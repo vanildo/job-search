@@ -1,5 +1,5 @@
 //! Optional DuckDB backend (cargo feature `duckdb-backend`). Compiling DuckDB from source is slow.
-use super::{validate_status, Application, DbError, NewApplication, Repository, Resume};
+use super::{validate_status, Application, DbError, NewApplication, Repository, Resume, ResumeVersion};
 use duckdb::{params, Connection};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -13,6 +13,7 @@ impl From<duckdb::Error> for DbError {
 pub struct DuckDbRepo(Mutex<Connection>);
 
 const APP_COLS: &str = "id, company, position, url, source, status, salary, location, notes, job_description";
+const VERSION_COLS: &str = "id, application_id, resume_id, content, ats_score, CAST(created_at AS VARCHAR)";
 const RESUME_COLS: &str = "id, name, content_md, file_path, is_base";
 
 impl DuckDbRepo {
@@ -27,6 +28,7 @@ impl DuckDbRepo {
     fn init(conn: Connection) -> Result<Self, DbError> {
         conn.execute_batch(include_str!("../../migrations/duckdb/001_init.sql"))?;
         conn.execute_batch(include_str!("../../migrations/duckdb/002_resumes.sql"))?;
+        conn.execute_batch(include_str!("../../migrations/duckdb/003_resume_versions.sql"))?;
         Ok(DuckDbRepo(Mutex::new(conn)))
     }
 
@@ -47,6 +49,17 @@ fn row_to_app(r: &duckdb::Row) -> duckdb::Result<Application> {
         location: r.get(7)?,
         notes: r.get(8)?,
         job_description: r.get(9)?,
+    })
+}
+
+fn row_to_version(r: &duckdb::Row) -> duckdb::Result<ResumeVersion> {
+    Ok(ResumeVersion {
+        id: r.get(0)?,
+        application_id: r.get(1)?,
+        resume_id: r.get(2)?,
+        content: r.get(3)?,
+        ats_score: r.get(4)?,
+        created_at: r.get(5)?,
     })
 }
 
@@ -101,6 +114,7 @@ impl Repository for DuckDbRepo {
     fn delete(&self, id: i64) -> Result<(), DbError> {
         let conn = self.conn()?;
         conn.execute("DELETE FROM status_history WHERE application_id = ?", params![id])?;
+        conn.execute("DELETE FROM resume_versions WHERE application_id = ?", params![id])?;
         conn.execute("DELETE FROM applications WHERE id = ?", params![id])?;
         Ok(())
     }
@@ -154,6 +168,31 @@ impl Repository for DuckDbRepo {
         let conn = self.conn()?;
         conn.execute("DELETE FROM resumes WHERE id = ?", params![id])?;
         Ok(())
+    }
+
+    fn save_version(&self, application_id: i64, resume_id: Option<i64>, content: &str, ats_score: i64) -> Result<ResumeVersion, DbError> {
+        let conn = self.conn()?;
+        let id: i64 = conn.query_row(
+            "INSERT INTO resume_versions (application_id, resume_id, content, ats_score) VALUES (?, ?, ?, ?) RETURNING id",
+            params![application_id, resume_id, content, ats_score],
+            |r| r.get(0),
+        )?;
+        drop(conn);
+        self.get_version(id)
+    }
+
+    fn get_version(&self, id: i64) -> Result<ResumeVersion, DbError> {
+        let conn = self.conn()?;
+        Ok(conn.query_row(&format!("SELECT {VERSION_COLS} FROM resume_versions WHERE id = ?"), params![id], row_to_version)?)
+    }
+
+    fn list_versions(&self, application_id: i64) -> Result<Vec<ResumeVersion>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {VERSION_COLS} FROM resume_versions WHERE application_id = ? ORDER BY id DESC"
+        ))?;
+        let rows = stmt.query_map(params![application_id], row_to_version)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 }
 

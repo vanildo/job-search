@@ -2,6 +2,8 @@
   import { invoke } from "@tauri-apps/api/core";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { onMount } from "svelte";
+  import ThemeToggle from "$lib/ThemeToggle.svelte";
+  import TailorPanel from "$lib/TailorPanel.svelte";
 
   const STATUSES = ["Saved", "Applied", "Screening", "Interview", "Offer", "Rejected", "Withdrawn", "Ghosted"];
 
@@ -105,7 +107,10 @@
 </script>
 
 <main>
-  <h1>Job Tracker</h1>
+  <header>
+    <h1>Job Tracker</h1>
+    <ThemeToggle />
+  </header>
 
   <form onsubmit={add}>
     <input placeholder="Company" bind:value={form.company} />
@@ -176,24 +181,28 @@
       {/if}
     {/if}
   </section>
+
+  <TailorPanel {apps} {resumes} />
 </main>
 
 <style>
-  :global(body) { margin: 0; font-family: system-ui, sans-serif; background: #f4f5f7; color: #1c1e21; }
   main { padding: 1rem; }
-  h1 { margin: 0 0 1rem; }
+  header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; }
+  h1 { margin: 0; }
   form { display: flex; gap: .5rem; margin-bottom: 1rem; }
-  input { flex: 1; padding: .5rem; border: 1px solid #c8ccd0; border-radius: 6px; }
-  button { padding: .5rem 1rem; border: 0; border-radius: 6px; background: #2563eb; color: #fff; cursor: pointer; }
+  input, select { padding: .5rem; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--fg); }
+  input { flex: 1; }
+  input::placeholder { color: var(--muted); }
+  button { padding: .5rem 1rem; border: 0; border-radius: 6px; background: var(--accent); color: var(--accent-fg); cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
   .board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(200px, 1fr); gap: .75rem; overflow-x: auto; }
-  section { background: #e6e8eb; border-radius: 8px; padding: .5rem; min-height: 60vh; }
+  section { background: var(--column); border-radius: 8px; padding: .5rem; min-height: 60vh; }
   h2 { font-size: .9rem; margin: .25rem; display: flex; justify-content: space-between; }
-  article { background: #fff; border-radius: 6px; padding: .6rem; margin-bottom: .5rem; cursor: grab; box-shadow: 0 1px 2px #0002; }
+  article { background: var(--surface); border-radius: 6px; padding: .6rem; margin-bottom: .5rem; cursor: grab; box-shadow: 0 1px 2px var(--shadow); }
   footer { margin-top: .4rem; display: flex; gap: .5rem; }
-  .link { background: none; color: #2563eb; padding: 0; }
-  .panel { margin-top: 1.5rem; min-height: 0; background: #fff; }
+  .link { background: none; color: var(--accent); padding: 0; }
+  .panel { margin-top: 1.5rem; min-height: 0; background: var(--surface); }
   .row { display: flex; gap: .5rem; margin: .5rem 0; }
-  select { padding: .5rem; border-radius: 6px; border: 1px solid #c8ccd0; }
   .big { font-size: 1.2rem; }
-  .error { color: #b91c1c; }
+  .error { color: var(--danger); }
 </style>

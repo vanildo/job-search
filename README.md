@@ -2,7 +2,7 @@
 
 A personal, local-first desktop app for tracking job applications. It records each application's status, position and link, tailors resumes to a job, and scores them for ATS (applicant tracking system) fit.
 
-**Stack:** Tauri 2 (Rust) · SvelteKit + Svelte 5 · SQLite (bundled; DuckDB optional) · Claude API (planned)
+**Stack:** Tauri 2 (Rust) · SvelteKit + Svelte 5 · SQLite (bundled; DuckDB optional) · Claude API (`claude-opus-5-6` via the official `anthropic` crate)
 
 ## Status
 
@@ -10,7 +10,7 @@ A personal, local-first desktop app for tracking job applications. It records ea
 |---|---|---|
 | 1 | Scaffold, database migrations, application CRUD, kanban board, import from a job link | Built. Rust tests pass; the GUI has not been run by hand |
 | 2 | Resume import (PDF, DOCX, MD, TXT), local ATS scoring, base-resume management | Built. Rust tests pass; the GUI has not been run by hand |
-| 3 | Claude rewriting with diff review, resume versions per application, DOCX/PDF export | Planned |
+| 3 | Claude rewriting with diff review, resume versions per application, DOCX/PDF export | Built. Rust tests pass (Claude calls are mocked); not yet run against the live API or in the GUI |
 | 4 | Opt-in LinkedIn MCP client, dashboard, reminders | Planned |
 | 5 | The app's own MCP server, Gmail status sync | Planned |
 
@@ -40,6 +40,7 @@ DuckDB is opt-in at build time: `cargo build --features duckdb-backend`. It comp
 ## Planned features
 
 **Tracking**
+- Light, dark and automatic (follow the OS) themes, switched from the header and remembered between runs.
 - Kanban board with 8 statuses: Saved, Applied, Screening, Interview, Offer, Rejected, Withdrawn, Ghosted.
 - Status history for every change.
 - Import from a job link by reading the page's schema.org `JobPosting` data.
@@ -356,13 +357,15 @@ Each phase ends with passing tests and a manual check in `npm run tauri dev`.
 - Commands: `list_resumes`, `import_resume`, `save_resume`, `set_base_resume`, `delete_resume`, `score_resume`.
 - **Still to do:** replace the path text box with a file picker (Tauri dialog plugin), add a resume editor, and tune scoring on real job descriptions.
 
-### Phase 3: Claude rewriting
-- `ai` module: Claude API client, API key in the OS keyring, settings screen.
-- Prompt that forbids invented experience; structured output of discrete changes.
-- Diff view, per-change accept, live rescoring.
-- `migrations/003_resume_versions.sql`, DOCX and PDF export of ATS-safe output.
-- Tests with a mocked HTTP layer; a manual run with a real key.
-- Optional: cover letter and interview-prep questions.
+### Phase 3: Claude rewriting (built)
+- `ai` module: official `anthropic` crate, structured output (`parse::<Suggestions>`), model `claude-opus-5-6`. Credentials: a key saved in the OS keyring, else `ANTHROPIC_API_KEY` or an `ant auth login` profile.
+- Prompt forbids invented experience. Claude returns small edits (`original`, `replacement`, `reason`) plus `unsupported_keywords`.
+- `resume::changes::vet` drops edits whose original text isn't in the resume exactly once, and warns when an edit adds a number or a job keyword the resume never mentions. Edits with warnings start unticked.
+- Diff view with per-edit accept and live rescoring (`preview_changes` applies the accepted edits and scores the result; nothing is saved).
+- `resume_versions` table (both backends). `save_version` stores the text with its ATS score.
+- Export (`resume::export`): DOCX and PDF built in-process as a single column of plain text, plus Markdown. Both round-trip through the app's own importers in tests.
+- Commands: `suggest_changes`, `preview_changes`, `save_version`, `list_versions`, `export_version`, `save_api_key`, `clear_api_key`, `api_key_status`.
+- **Still to do:** run against the live API, a file picker for export paths, cover letter and interview prep, refusal fallbacks (the SDK's fallback middleware only covers the beta endpoint, which the structured-output call doesn't use), and PDF output for non-Latin-1 characters (they print as `?`).
 
 ### Phase 4: LinkedIn (opt-in), dashboard, reminders
 - `JobSource` trait with three implementations: JSON-LD fetch, MCP adapter, manual.

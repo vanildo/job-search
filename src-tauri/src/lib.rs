@@ -1,8 +1,9 @@
+mod ai;
 mod db;
 mod resume;
 mod sources;
 
-use db::{Application, DbError, NewApplication, Resume, Store};
+use db::{Application, DbError, NewApplication, Resume, ResumeVersion, Store};
 use tauri::{Manager, State};
 
 #[tauri::command]
@@ -67,6 +68,99 @@ fn score_resume(db: State<Store>, resume_id: i64, application_id: i64) -> Result
     Ok(resume::ats::score(&r.content_md, &jd))
 }
 
+// ---- Phase 3: Claude tailoring, versions, export ----
+
+/// Load a resume and the job description of an application, or explain what is missing.
+fn load_pair(db: &Store, resume_id: i64, application_id: i64) -> Result<(Resume, String), String> {
+    let r = db.get_resume(resume_id).map_err(|e| e.to_string())?;
+    let a = db.get(application_id).map_err(|e| e.to_string())?;
+    let jd = a
+        .job_description
+        .filter(|d| !d.trim().is_empty())
+        .ok_or("This application has no job description to tailor against")?;
+    Ok((r, jd))
+}
+
+#[tauri::command]
+async fn suggest_changes(db: State<'_, Store>, resume_id: i64, application_id: i64) -> Result<ai::SuggestionSet, String> {
+    let (resume, jd) = load_pair(&db, resume_id, application_id)?;
+    let source = ai::ClaudeSource::from_settings().map_err(|e| e.to_string())?;
+    ai::tailor(&source, &resume.content_md, &jd).await.map_err(|e| e.to_string())
+}
+
+#[derive(serde::Serialize)]
+struct Preview {
+    text: String,
+    score: resume::ats::Score,
+    skipped: Vec<usize>,
+}
+
+/// Apply the accepted suggestions to the resume and score the result. Nothing is saved.
+#[tauri::command]
+fn preview_changes(
+    db: State<Store>,
+    resume_id: i64,
+    application_id: i64,
+    accepted: Vec<resume::changes::Suggestion>,
+) -> Result<Preview, String> {
+    let (resume, jd) = load_pair(&db, resume_id, application_id)?;
+    let (text, skipped) = resume::changes::apply(&resume.content_md, &accepted);
+    let score = resume::ats::score(&text, &jd);
+    Ok(Preview { text, score, skipped })
+}
+
+/// Save text as a version for the application, scoring it against the job description.
+#[tauri::command]
+fn save_version(db: State<Store>, resume_id: i64, application_id: i64, content: String) -> Result<ResumeVersion, String> {
+    let (_, jd) = load_pair(&db, resume_id, application_id)?;
+    let score = resume::ats::score(&content, &jd).score;
+    db.save_version(application_id, Some(resume_id), &content, score as i64).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_versions(db: State<Store>, application_id: i64) -> Result<Vec<ResumeVersion>, DbError> {
+    db.list_versions(application_id)
+}
+
+/// Write a saved version to `path` as `docx`, `pdf` or `md`. The extension is added if missing.
+#[tauri::command]
+fn export_version(db: State<Store>, version_id: i64, path: String, format: String) -> Result<String, String> {
+    let v = db.get_version(version_id).map_err(|e| e.to_string())?;
+    let (ext, bytes) = match format.as_str() {
+        "docx" => ("docx", resume::export::to_docx(&v.content)),
+        "pdf" => ("pdf", resume::export::to_pdf(&v.content)),
+        "md" => ("md", v.content.clone().into_bytes()),
+        other => return Err(format!("unsupported export format '{other}' (use docx, pdf or md)")),
+    };
+    let mut target = std::path::PathBuf::from(path.trim());
+    if target.as_os_str().is_empty() {
+        return Err("enter a file path to export to".into());
+    }
+    if target.extension().and_then(|e| e.to_str()) != Some(ext) {
+        target.set_extension(ext);
+    }
+    std::fs::write(&target, bytes).map_err(|e| format!("could not write {}: {e}", target.display()))?;
+    Ok(target.display().to_string())
+}
+
+#[tauri::command]
+fn save_api_key(key: String) -> Result<(), ai::AiError> {
+    if key.trim().is_empty() {
+        return Err(ai::AiError::Keyring("the key is empty".into()));
+    }
+    ai::save_key(&key)
+}
+
+#[tauri::command]
+fn clear_api_key() -> Result<(), ai::AiError> {
+    ai::clear_key()
+}
+
+#[tauri::command]
+fn api_key_status() -> ai::KeySource {
+    ai::key_source()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -89,7 +183,15 @@ pub fn run() {
             save_resume,
             set_base_resume,
             delete_resume,
-            score_resume
+            score_resume,
+            suggest_changes,
+            preview_changes,
+            save_version,
+            list_versions,
+            export_version,
+            save_api_key,
+            clear_api_key,
+            api_key_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

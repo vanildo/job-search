@@ -74,6 +74,17 @@ pub struct Resume {
     pub is_base: bool,
 }
 
+/// A tailored resume saved for one application.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ResumeVersion {
+    pub id: i64,
+    pub application_id: i64,
+    pub resume_id: Option<i64>,
+    pub content: String,
+    pub ats_score: i64,
+    pub created_at: String,
+}
+
 /// Storage interface. Implementations must be safe to share across threads.
 pub trait Repository: Send + Sync {
     fn add(&self, n: NewApplication) -> Result<Application, DbError>;
@@ -92,6 +103,11 @@ pub trait Repository: Send + Sync {
     fn update_resume(&self, id: i64, name: &str, content: &str) -> Result<Resume, DbError>;
     fn set_base_resume(&self, id: i64) -> Result<(), DbError>;
     fn delete_resume(&self, id: i64) -> Result<(), DbError>;
+
+    fn save_version(&self, application_id: i64, resume_id: Option<i64>, content: &str, ats_score: i64) -> Result<ResumeVersion, DbError>;
+    fn get_version(&self, id: i64) -> Result<ResumeVersion, DbError>;
+    /// Newest first.
+    fn list_versions(&self, application_id: i64) -> Result<Vec<ResumeVersion>, DbError>;
 }
 
 /// Shared handle stored in Tauri state.
@@ -214,6 +230,19 @@ pub(crate) mod conformance {
         assert_eq!((u.name.as_str(), u.content_md.as_str()), ("A2", "new"));
         db.delete_resume(r1.id).unwrap();
         assert_eq!(db.list_resumes().unwrap().len(), 1);
+
+        let app = db.add(new("Globex")).unwrap();
+        let v1 = db.save_version(app.id, Some(r2.id), "first", 40).unwrap();
+        let v2 = db.save_version(app.id, None, "second", 75).unwrap();
+        assert_eq!((v1.application_id, v1.ats_score, v1.resume_id), (app.id, 40, Some(r2.id)));
+        assert_eq!(v2.resume_id, None);
+        assert!(!v1.created_at.is_empty());
+        let list = db.list_versions(app.id).unwrap();
+        assert_eq!(list.iter().map(|v| v.id).collect::<Vec<_>>(), vec![v2.id, v1.id]);
+        assert_eq!(db.get_version(v1.id).unwrap().content, "first");
+        assert!(db.list_versions(app.id + 999).unwrap().is_empty());
+        db.delete(app.id).unwrap();
+        assert!(db.list_versions(app.id).unwrap().is_empty(), "deleting an application removes its versions");
     }
 }
 

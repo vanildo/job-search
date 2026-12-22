@@ -1,4 +1,4 @@
-use super::{validate_status, Application, DbError, NewApplication, Repository, Resume};
+use super::{validate_status, Application, DbError, NewApplication, Repository, Resume, ResumeVersion};
 use rusqlite::{params, Connection};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -12,6 +12,7 @@ impl From<rusqlite::Error> for DbError {
 pub struct SqliteRepo(Mutex<Connection>);
 
 const APP_COLS: &str = "id, company, position, url, source, status, salary, location, notes, job_description";
+const VERSION_COLS: &str = "id, application_id, resume_id, content, ats_score, created_at";
 const RESUME_COLS: &str = "id, name, content_md, file_path, is_base";
 
 impl SqliteRepo {
@@ -26,6 +27,7 @@ impl SqliteRepo {
     fn init(conn: Connection) -> Result<Self, DbError> {
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(include_str!("../../migrations/sqlite/001_init.sql"))?;
+        conn.execute_batch(include_str!("../../migrations/sqlite/002_resume_versions.sql"))?;
         Ok(SqliteRepo(Mutex::new(conn)))
     }
 
@@ -46,6 +48,17 @@ fn row_to_app(r: &rusqlite::Row) -> rusqlite::Result<Application> {
         location: r.get(7)?,
         notes: r.get(8)?,
         job_description: r.get(9)?,
+    })
+}
+
+fn row_to_version(r: &rusqlite::Row) -> rusqlite::Result<ResumeVersion> {
+    Ok(ResumeVersion {
+        id: r.get(0)?,
+        application_id: r.get(1)?,
+        resume_id: r.get(2)?,
+        content: r.get(3)?,
+        ats_score: r.get(4)?,
+        created_at: r.get(5)?,
     })
 }
 
@@ -111,6 +124,7 @@ impl Repository for SqliteRepo {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM status_history WHERE application_id = ?", params![id])?;
+        tx.execute("DELETE FROM resume_versions WHERE application_id = ?", params![id])?;
         tx.execute("DELETE FROM applications WHERE id = ?", params![id])?;
         tx.commit()?;
         Ok(())
@@ -165,6 +179,31 @@ impl Repository for SqliteRepo {
         let conn = self.conn()?;
         conn.execute("DELETE FROM resumes WHERE id = ?", params![id])?;
         Ok(())
+    }
+
+    fn save_version(&self, application_id: i64, resume_id: Option<i64>, content: &str, ats_score: i64) -> Result<ResumeVersion, DbError> {
+        let conn = self.conn()?;
+        let id: i64 = conn.query_row(
+            "INSERT INTO resume_versions (application_id, resume_id, content, ats_score) VALUES (?, ?, ?, ?) RETURNING id",
+            params![application_id, resume_id, content, ats_score],
+            |r| r.get(0),
+        )?;
+        drop(conn);
+        self.get_version(id)
+    }
+
+    fn get_version(&self, id: i64) -> Result<ResumeVersion, DbError> {
+        let conn = self.conn()?;
+        Ok(conn.query_row(&format!("SELECT {VERSION_COLS} FROM resume_versions WHERE id = ?"), params![id], row_to_version)?)
+    }
+
+    fn list_versions(&self, application_id: i64) -> Result<Vec<ResumeVersion>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {VERSION_COLS} FROM resume_versions WHERE application_id = ? ORDER BY id DESC"
+        ))?;
+        let rows = stmt.query_map(params![application_id], row_to_version)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 }
 
