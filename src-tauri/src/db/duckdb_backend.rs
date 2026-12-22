@@ -1,0 +1,168 @@
+//! Optional DuckDB backend (cargo feature `duckdb-backend`). Compiling DuckDB from source is slow.
+use super::{validate_status, Application, DbError, NewApplication, Repository, Resume};
+use duckdb::{params, Connection};
+use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
+
+impl From<duckdb::Error> for DbError {
+    fn from(e: duckdb::Error) -> Self {
+        DbError::Backend(e.to_string())
+    }
+}
+
+pub struct DuckDbRepo(Mutex<Connection>);
+
+const APP_COLS: &str = "id, company, position, url, source, status, salary, location, notes, job_description";
+const RESUME_COLS: &str = "id, name, content_md, file_path, is_base";
+
+impl DuckDbRepo {
+    pub fn open(path: &Path) -> Result<Self, DbError> {
+        Self::init(Connection::open(path)?)
+    }
+
+    pub fn open_in_memory() -> Result<Self, DbError> {
+        Self::init(Connection::open_in_memory()?)
+    }
+
+    fn init(conn: Connection) -> Result<Self, DbError> {
+        conn.execute_batch(include_str!("../../migrations/duckdb/001_init.sql"))?;
+        conn.execute_batch(include_str!("../../migrations/duckdb/002_resumes.sql"))?;
+        Ok(DuckDbRepo(Mutex::new(conn)))
+    }
+
+    fn conn(&self) -> Result<MutexGuard<'_, Connection>, DbError> {
+        self.0.lock().map_err(|_| DbError::Poisoned)
+    }
+}
+
+fn row_to_app(r: &duckdb::Row) -> duckdb::Result<Application> {
+    Ok(Application {
+        id: r.get(0)?,
+        company: r.get(1)?,
+        position: r.get(2)?,
+        url: r.get(3)?,
+        source: r.get(4)?,
+        status: r.get(5)?,
+        salary: r.get(6)?,
+        location: r.get(7)?,
+        notes: r.get(8)?,
+        job_description: r.get(9)?,
+    })
+}
+
+fn row_to_resume(r: &duckdb::Row) -> duckdb::Result<Resume> {
+    Ok(Resume { id: r.get(0)?, name: r.get(1)?, content_md: r.get(2)?, file_path: r.get(3)?, is_base: r.get(4)? })
+}
+
+impl Repository for DuckDbRepo {
+    fn add(&self, n: NewApplication) -> Result<Application, DbError> {
+        let conn = self.conn()?;
+        let id: i64 = conn.query_row(
+            "INSERT INTO applications (company, position, url, source, salary, location, notes, job_description)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            params![
+                n.company, n.position, n.url,
+                n.source.unwrap_or_else(|| "manual".into()),
+                n.salary, n.location, n.notes, n.job_description
+            ],
+            |r| r.get(0),
+        )?;
+        conn.execute("INSERT INTO status_history (application_id, status) VALUES (?, 'Saved')", params![id])?;
+        drop(conn);
+        self.get(id)
+    }
+
+    fn get(&self, id: i64) -> Result<Application, DbError> {
+        let conn = self.conn()?;
+        Ok(conn.query_row(&format!("SELECT {APP_COLS} FROM applications WHERE id = ?"), params![id], row_to_app)?)
+    }
+
+    fn list(&self) -> Result<Vec<Application>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!("SELECT {APP_COLS} FROM applications ORDER BY updated_at DESC, id DESC"))?;
+        let rows = stmt.query_map([], row_to_app)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn set_status(&self, id: i64, status: &str) -> Result<Application, DbError> {
+        validate_status(status)?;
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE applications SET status = ?, updated_at = current_timestamp,
+             applied_at = CASE WHEN ? = 'Applied' AND applied_at IS NULL THEN current_timestamp ELSE applied_at END
+             WHERE id = ?",
+            params![status, status, id],
+        )?;
+        conn.execute("INSERT INTO status_history (application_id, status) VALUES (?, ?)", params![id, status])?;
+        drop(conn);
+        self.get(id)
+    }
+
+    fn delete(&self, id: i64) -> Result<(), DbError> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM status_history WHERE application_id = ?", params![id])?;
+        conn.execute("DELETE FROM applications WHERE id = ?", params![id])?;
+        Ok(())
+    }
+
+    fn history_len(&self, id: i64) -> Result<i64, DbError> {
+        let conn = self.conn()?;
+        Ok(conn.query_row("SELECT count(*) FROM status_history WHERE application_id = ?", params![id], |r| r.get(0))?)
+    }
+
+    fn add_resume(&self, name: &str, content: &str, file_path: Option<&str>) -> Result<Resume, DbError> {
+        let conn = self.conn()?;
+        let first: i64 = conn.query_row("SELECT count(*) FROM resumes", [], |r| r.get(0))?;
+        let id: i64 = conn.query_row(
+            "INSERT INTO resumes (name, content_md, file_path, is_base) VALUES (?, ?, ?, ?) RETURNING id",
+            params![name, content, file_path, first == 0],
+            |r| r.get(0),
+        )?;
+        drop(conn);
+        self.get_resume(id)
+    }
+
+    fn get_resume(&self, id: i64) -> Result<Resume, DbError> {
+        let conn = self.conn()?;
+        Ok(conn.query_row(&format!("SELECT {RESUME_COLS} FROM resumes WHERE id = ?"), params![id], row_to_resume)?)
+    }
+
+    fn list_resumes(&self) -> Result<Vec<Resume>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!("SELECT {RESUME_COLS} FROM resumes ORDER BY is_base DESC, id"))?;
+        let rows = stmt.query_map([], row_to_resume)?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    fn update_resume(&self, id: i64, name: &str, content: &str) -> Result<Resume, DbError> {
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE resumes SET name = ?, content_md = ?, updated_at = current_timestamp WHERE id = ?",
+            params![name, content, id],
+        )?;
+        drop(conn);
+        self.get_resume(id)
+    }
+
+    fn set_base_resume(&self, id: i64) -> Result<(), DbError> {
+        let conn = self.conn()?;
+        conn.execute("UPDATE resumes SET is_base = (id = ?)", params![id])?;
+        Ok(())
+    }
+
+    fn delete_resume(&self, id: i64) -> Result<(), DbError> {
+        let conn = self.conn()?;
+        conn.execute("DELETE FROM resumes WHERE id = ?", params![id])?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duckdb_conforms() {
+        super::super::conformance::run_all(&DuckDbRepo::open_in_memory().unwrap());
+    }
+}

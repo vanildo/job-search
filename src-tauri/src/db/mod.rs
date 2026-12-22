@@ -1,18 +1,34 @@
-use duckdb::{params, Connection};
+//! Storage layer. `Repository` is the interface the rest of the app depends on;
+//! `open_from_env` is the factory that picks an implementation.
+//!
+//! Environment variables:
+//! - `JOB_TRACKER_DB_BACKEND`: `sqlite` (default) or `duckdb` (needs the `duckdb-backend` cargo feature).
+//! - `JOB_TRACKER_DB_PATH`: database file path, or `:memory:`. Defaults to `jobs.sqlite` / `jobs.duckdb`
+//!   in the app data directory.
+
 use serde::{Deserialize, Serialize};
-use std::path::Path;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[cfg(feature = "duckdb-backend")]
+mod duckdb_backend;
+mod sqlite_backend;
 
 pub const STATUSES: [&str; 8] = [
     "Saved", "Applied", "Screening", "Interview", "Offer", "Rejected", "Withdrawn", "Ghosted",
 ];
 
+pub const ENV_BACKEND: &str = "JOB_TRACKER_DB_BACKEND";
+pub const ENV_PATH: &str = "JOB_TRACKER_DB_PATH";
+
 #[derive(Debug, thiserror::Error)]
 pub enum DbError {
-    #[error(transparent)]
-    Duck(#[from] duckdb::Error),
+    #[error("database error: {0}")]
+    Backend(String),
     #[error("invalid status: {0}")]
     InvalidStatus(String),
+    #[error("unknown database backend '{0}' (expected: {1})")]
+    UnknownBackend(String, &'static str),
     #[error("lock poisoned")]
     Poisoned,
 }
@@ -37,15 +53,6 @@ pub struct Application {
     pub job_description: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct Resume {
-    pub id: i64,
-    pub name: String,
-    pub content_md: String,
-    pub file_path: Option<String>,
-    pub is_base: bool,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct NewApplication {
     pub company: String,
@@ -58,176 +65,114 @@ pub struct NewApplication {
     pub job_description: Option<String>,
 }
 
-pub struct Db(Mutex<Connection>);
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Resume {
+    pub id: i64,
+    pub name: String,
+    pub content_md: String,
+    pub file_path: Option<String>,
+    pub is_base: bool,
+}
 
-impl Db {
-    pub fn open(path: &Path) -> Result<Self, DbError> {
-        Self::init(Connection::open(path)?)
+/// Storage interface. Implementations must be safe to share across threads.
+pub trait Repository: Send + Sync {
+    fn add(&self, n: NewApplication) -> Result<Application, DbError>;
+    fn get(&self, id: i64) -> Result<Application, DbError>;
+    fn list(&self) -> Result<Vec<Application>, DbError>;
+    /// Validates `status` against `STATUSES`, records history, and sets `applied_at` on the first `Applied`.
+    fn set_status(&self, id: i64, status: &str) -> Result<Application, DbError>;
+    fn delete(&self, id: i64) -> Result<(), DbError>;
+    #[allow(dead_code)] // used by tests; will back the dashboard
+    fn history_len(&self, id: i64) -> Result<i64, DbError>;
+
+    /// The first resume added becomes the base resume.
+    fn add_resume(&self, name: &str, content: &str, file_path: Option<&str>) -> Result<Resume, DbError>;
+    fn get_resume(&self, id: i64) -> Result<Resume, DbError>;
+    fn list_resumes(&self) -> Result<Vec<Resume>, DbError>;
+    fn update_resume(&self, id: i64, name: &str, content: &str) -> Result<Resume, DbError>;
+    fn set_base_resume(&self, id: i64) -> Result<(), DbError>;
+    fn delete_resume(&self, id: i64) -> Result<(), DbError>;
+}
+
+/// Shared handle stored in Tauri state.
+pub type Store = Arc<dyn Repository>;
+
+pub(crate) fn validate_status(status: &str) -> Result<(), DbError> {
+    if STATUSES.contains(&status) {
+        Ok(())
+    } else {
+        Err(DbError::InvalidStatus(status.into()))
     }
+}
 
-    pub fn open_in_memory() -> Result<Self, DbError> {
-        Self::init(Connection::open_in_memory()?)
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Backend {
+    Sqlite,
+    #[cfg(feature = "duckdb-backend")]
+    DuckDb,
+}
 
-    fn init(conn: Connection) -> Result<Self, DbError> {
-        conn.execute_batch(include_str!("../../migrations/001_init.sql"))?;
-        conn.execute_batch(include_str!("../../migrations/002_resumes.sql"))?;
-        Ok(Db(Mutex::new(conn)))
-    }
+#[cfg(feature = "duckdb-backend")]
+const SUPPORTED: &str = "sqlite, duckdb";
+#[cfg(not(feature = "duckdb-backend"))]
+const SUPPORTED: &str = "sqlite (rebuild with --features duckdb-backend for duckdb)";
 
-    fn conn(&self) -> Result<std::sync::MutexGuard<'_, Connection>, DbError> {
-        self.0.lock().map_err(|_| DbError::Poisoned)
-    }
-
-    pub fn add(&self, n: NewApplication) -> Result<Application, DbError> {
-        let conn = self.conn()?;
-        let id: i64 = conn.query_row(
-            "INSERT INTO applications (company, position, url, source, salary, location, notes, job_description)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
-            params![
-                n.company, n.position, n.url,
-                n.source.unwrap_or_else(|| "manual".into()),
-                n.salary, n.location, n.notes, n.job_description
-            ],
-            |r| r.get(0),
-        )?;
-        conn.execute(
-            "INSERT INTO status_history (application_id, status) VALUES (?, 'Saved')",
-            params![id],
-        )?;
-        drop(conn);
-        self.get(id)
-    }
-
-    pub fn get(&self, id: i64) -> Result<Application, DbError> {
-        let conn = self.conn()?;
-        Ok(conn.query_row(
-            "SELECT id, company, position, url, source, status, salary, location, notes, job_description
-             FROM applications WHERE id = ?",
-            params![id],
-            row_to_app,
-        )?)
-    }
-
-    pub fn list(&self) -> Result<Vec<Application>, DbError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, company, position, url, source, status, salary, location, notes, job_description
-             FROM applications ORDER BY updated_at DESC, id DESC",
-        )?;
-        let rows = stmt.query_map([], row_to_app)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
-
-    pub fn set_status(&self, id: i64, status: &str) -> Result<Application, DbError> {
-        if !STATUSES.contains(&status) {
-            return Err(DbError::InvalidStatus(status.into()));
+impl Backend {
+    pub fn parse(s: &str) -> Result<Self, DbError> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "" | "sqlite" => Ok(Backend::Sqlite),
+            #[cfg(feature = "duckdb-backend")]
+            "duckdb" => Ok(Backend::DuckDb),
+            other => Err(DbError::UnknownBackend(other.into(), SUPPORTED)),
         }
-        let conn = self.conn()?;
-        conn.execute(
-            "UPDATE applications SET status = ?, updated_at = current_timestamp,
-             applied_at = CASE WHEN ? = 'Applied' AND applied_at IS NULL THEN current_timestamp ELSE applied_at END
-             WHERE id = ?",
-            params![status, status, id],
-        )?;
-        conn.execute(
-            "INSERT INTO status_history (application_id, status) VALUES (?, ?)",
-            params![id, status],
-        )?;
-        drop(conn);
-        self.get(id)
     }
 
-    pub fn delete(&self, id: i64) -> Result<(), DbError> {
-        let conn = self.conn()?;
-        conn.execute("DELETE FROM status_history WHERE application_id = ?", params![id])?;
-        conn.execute("DELETE FROM applications WHERE id = ?", params![id])?;
-        Ok(())
-    }
-
-    pub fn add_resume(&self, name: &str, content: &str, file_path: Option<&str>) -> Result<Resume, DbError> {
-        let conn = self.conn()?;
-        let first: i64 = conn.query_row("SELECT count(*) FROM resumes", [], |r| r.get(0))?;
-        let id: i64 = conn.query_row(
-            "INSERT INTO resumes (name, content_md, file_path, is_base) VALUES (?, ?, ?, ?) RETURNING id",
-            params![name, content, file_path, first == 0],
-            |r| r.get(0),
-        )?;
-        drop(conn);
-        self.get_resume(id)
-    }
-
-    pub fn get_resume(&self, id: i64) -> Result<Resume, DbError> {
-        let conn = self.conn()?;
-        Ok(conn.query_row(
-            "SELECT id, name, content_md, file_path, is_base FROM resumes WHERE id = ?",
-            params![id],
-            row_to_resume,
-        )?)
-    }
-
-    pub fn list_resumes(&self) -> Result<Vec<Resume>, DbError> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, name, content_md, file_path, is_base FROM resumes ORDER BY is_base DESC, id",
-        )?;
-        let rows = stmt.query_map([], row_to_resume)?;
-        Ok(rows.collect::<Result<Vec<_>, _>>()?)
-    }
-
-    pub fn update_resume(&self, id: i64, name: &str, content: &str) -> Result<Resume, DbError> {
-        let conn = self.conn()?;
-        conn.execute(
-            "UPDATE resumes SET name = ?, content_md = ?, updated_at = current_timestamp WHERE id = ?",
-            params![name, content, id],
-        )?;
-        drop(conn);
-        self.get_resume(id)
-    }
-
-    pub fn set_base_resume(&self, id: i64) -> Result<(), DbError> {
-        let conn = self.conn()?;
-        conn.execute("UPDATE resumes SET is_base = (id = ?)", params![id])?;
-        Ok(())
-    }
-
-    pub fn delete_resume(&self, id: i64) -> Result<(), DbError> {
-        let conn = self.conn()?;
-        conn.execute("DELETE FROM resumes WHERE id = ?", params![id])?;
-        Ok(())
-    }
-
-    pub fn history_len(&self, id: i64) -> Result<i64, DbError> {
-        let conn = self.conn()?;
-        Ok(conn.query_row(
-            "SELECT count(*) FROM status_history WHERE application_id = ?",
-            params![id],
-            |r| r.get(0),
-        )?)
+    fn default_file(self) -> &'static str {
+        match self {
+            Backend::Sqlite => "jobs.sqlite",
+            #[cfg(feature = "duckdb-backend")]
+            Backend::DuckDb => "jobs.duckdb",
+        }
     }
 }
 
-fn row_to_resume(r: &duckdb::Row) -> duckdb::Result<Resume> {
-    Ok(Resume { id: r.get(0)?, name: r.get(1)?, content_md: r.get(2)?, file_path: r.get(3)?, is_base: r.get(4)? })
+/// Factory: opens the backend selected by the environment (default: SQLite).
+pub fn open_from_env(default_dir: &Path) -> Result<Store, DbError> {
+    open_with(
+        std::env::var(ENV_BACKEND).ok().as_deref(),
+        std::env::var(ENV_PATH).ok().as_deref(),
+        default_dir,
+    )
 }
 
-fn row_to_app(r: &duckdb::Row) -> duckdb::Result<Application> {
-    Ok(Application {
-        id: r.get(0)?,
-        company: r.get(1)?,
-        position: r.get(2)?,
-        url: r.get(3)?,
-        source: r.get(4)?,
-        status: r.get(5)?,
-        salary: r.get(6)?,
-        location: r.get(7)?,
-        notes: r.get(8)?,
-        job_description: r.get(9)?,
-    })
+/// Same as `open_from_env` with explicit values, so it can be tested without touching the environment.
+pub fn open_with(backend: Option<&str>, path: Option<&str>, default_dir: &Path) -> Result<Store, DbError> {
+    let backend = Backend::parse(backend.unwrap_or(""))?;
+    let path = path.map(str::trim).filter(|p| !p.is_empty());
+    let target = match path {
+        Some(":memory:") => None,
+        Some(p) => Some(PathBuf::from(p)),
+        None => Some(default_dir.join(backend.default_file())),
+    };
+    if let Some(parent) = target.as_ref().and_then(|t| t.parent()).filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| DbError::Backend(e.to_string()))?;
+    }
+    let store: Store = match backend {
+        Backend::Sqlite => Arc::new(match &target {
+            Some(t) => sqlite_backend::SqliteRepo::open(t)?,
+            None => sqlite_backend::SqliteRepo::open_in_memory()?,
+        }),
+        #[cfg(feature = "duckdb-backend")]
+        Backend::DuckDb => Arc::new(match &target {
+            Some(t) => duckdb_backend::DuckDbRepo::open(t)?,
+            None => duckdb_backend::DuckDbRepo::open_in_memory()?,
+        }),
+    };
+    Ok(store)
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod conformance {
     use super::*;
 
     fn new(company: &str) -> NewApplication {
@@ -243,53 +188,73 @@ mod tests {
         }
     }
 
-    #[test]
-    fn add_and_list() {
-        let db = Db::open_in_memory().unwrap();
+    /// Behaviour every backend must satisfy.
+    pub fn run_all(db: &dyn Repository) {
         let a = db.add(new("Acme")).unwrap();
-        assert_eq!(a.status, "Saved");
-        assert_eq!(a.source, "manual");
+        assert_eq!((a.status.as_str(), a.source.as_str()), ("Saved", "manual"));
         assert_eq!(db.list().unwrap().len(), 1);
-    }
 
-    #[test]
-    fn status_change_records_history() {
-        let db = Db::open_in_memory().unwrap();
-        let a = db.add(new("Acme")).unwrap();
         let a = db.set_status(a.id, "Applied").unwrap();
         assert_eq!(a.status, "Applied");
         assert_eq!(db.history_len(a.id).unwrap(), 2);
-    }
-
-    #[test]
-    fn rejects_invalid_status() {
-        let db = Db::open_in_memory().unwrap();
-        let a = db.add(new("Acme")).unwrap();
         assert!(matches!(db.set_status(a.id, "Bogus"), Err(DbError::InvalidStatus(_))));
-    }
 
-    #[test]
-    fn first_resume_is_base_and_base_can_move() {
-        let db = Db::open_in_memory().unwrap();
-        let a = db.add_resume("A", "text a", None).unwrap();
-        let b = db.add_resume("B", "text b", Some("/x.pdf")).unwrap();
-        assert!(a.is_base && !b.is_base);
-        db.set_base_resume(b.id).unwrap();
-        let l = db.list_resumes().unwrap();
-        assert_eq!(l[0].id, b.id);
-        assert!(l.iter().filter(|r| r.is_base).count() == 1);
-        let u = db.update_resume(a.id, "A2", "new").unwrap();
-        assert_eq!((u.name.as_str(), u.content_md.as_str()), ("A2", "new"));
-        db.delete_resume(a.id).unwrap();
-        assert_eq!(db.list_resumes().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn delete_removes_rows() {
-        let db = Db::open_in_memory().unwrap();
-        let a = db.add(new("Acme")).unwrap();
         db.delete(a.id).unwrap();
         assert!(db.list().unwrap().is_empty());
         assert_eq!(db.history_len(a.id).unwrap(), 0);
+
+        let r1 = db.add_resume("A", "text a", None).unwrap();
+        let r2 = db.add_resume("B", "text b", Some("/x.pdf")).unwrap();
+        assert!(r1.is_base && !r2.is_base);
+        db.set_base_resume(r2.id).unwrap();
+        let l = db.list_resumes().unwrap();
+        assert_eq!(l[0].id, r2.id);
+        assert_eq!(l.iter().filter(|r| r.is_base).count(), 1);
+        let u = db.update_resume(r1.id, "A2", "new").unwrap();
+        assert_eq!((u.name.as_str(), u.content_md.as_str()), ("A2", "new"));
+        db.delete_resume(r1.id).unwrap();
+        assert_eq!(db.list_resumes().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_to_sqlite() {
+        assert_eq!(Backend::parse("").unwrap(), Backend::Sqlite);
+        assert_eq!(Backend::parse(" SQLite ").unwrap(), Backend::Sqlite);
+    }
+
+    #[test]
+    fn unknown_backend_is_an_error() {
+        assert!(matches!(Backend::parse("oracle"), Err(DbError::UnknownBackend(..))));
+    }
+
+    #[test]
+    fn factory_opens_in_memory_sqlite() {
+        let db = open_with(None, Some(":memory:"), Path::new("/nonexistent")).unwrap();
+        conformance::run_all(db.as_ref());
+    }
+
+    #[test]
+    fn factory_uses_default_file_in_dir_and_persists() {
+        let dir = std::env::temp_dir().join(format!("job-tracker-test-{}", std::process::id()));
+        {
+            let db = open_with(None, None, &dir).unwrap();
+            db.add_resume("persisted", "x", None).unwrap();
+        }
+        assert!(dir.join("jobs.sqlite").exists());
+        let db = open_with(Some("sqlite"), None, &dir).unwrap();
+        assert_eq!(db.list_resumes().unwrap()[0].name, "persisted");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(feature = "duckdb-backend")]
+    #[test]
+    fn factory_opens_in_memory_duckdb() {
+        let db = open_with(Some("duckdb"), Some(":memory:"), Path::new("/nonexistent")).unwrap();
+        conformance::run_all(db.as_ref());
     }
 }

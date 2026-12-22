@@ -61,7 +61,47 @@
     catch (e) { error = String(e); }
   }
 
-  onMount(load);
+  type Resume = { id: number; name: string; content_md: string; is_base: boolean };
+  type Score = { score: number; keyword_score: number; matched: string[]; missing: string[]; format_issues: string[] };
+  let resumes = $state<Resume[]>([]);
+  let resumePath = $state("");
+  let scoreAppId = $state<number | null>(null);
+  let scoreResumeId = $state<number | null>(null);
+  let result = $state<Score | null>(null);
+
+  async function loadResumes() {
+    try {
+      resumes = await invoke<Resume[]>("list_resumes");
+      if (scoreResumeId === null && resumes.length) scoreResumeId = resumes[0].id;
+    } catch (e) { error = String(e); }
+  }
+
+  async function importResume() {
+    if (!resumePath.trim()) return;
+    try {
+      await invoke("import_resume", { path: resumePath.trim() });
+      resumePath = "";
+      await loadResumes();
+    } catch (e) { error = String(e); }
+  }
+
+  async function makeBase(id: number) {
+    try { await invoke("set_base_resume", { id }); await loadResumes(); } catch (e) { error = String(e); }
+  }
+
+  async function removeResume(id: number) {
+    try { await invoke("delete_resume", { id }); scoreResumeId = null; await loadResumes(); } catch (e) { error = String(e); }
+  }
+
+  async function runScore() {
+    if (scoreResumeId === null || scoreAppId === null) return;
+    error = ""; result = null;
+    try {
+      result = await invoke<Score>("score_resume", { resumeId: scoreResumeId, applicationId: scoreAppId });
+    } catch (e) { error = String(e); }
+  }
+
+  onMount(() => { load(); loadResumes(); });
 </script>
 
 <main>
@@ -99,6 +139,43 @@
       </section>
     {/each}
   </div>
+
+  <section class="panel">
+    <h2>Resumes &amp; ATS score</h2>
+    <form onsubmit={(e) => { e.preventDefault(); importResume(); }}>
+      <input placeholder="Path to resume (.pdf, .docx, .md, .txt)" bind:value={resumePath} />
+      <button type="submit">Import resume</button>
+    </form>
+    <ul>
+      {#each resumes as r (r.id)}
+        <li>
+          {r.name} {#if r.is_base}<em>(base)</em>{:else}<button class="link" onclick={() => makeBase(r.id)}>Make base</button>{/if}
+          <button class="link" onclick={() => removeResume(r.id)}>Delete</button>
+        </li>
+      {/each}
+    </ul>
+    {#if resumes.length}
+      <div class="row">
+        <select bind:value={scoreResumeId}>
+          {#each resumes as r}<option value={r.id}>{r.name}</option>{/each}
+        </select>
+        <select bind:value={scoreAppId}>
+          <option value={null}>Select application…</option>
+          {#each apps as a}<option value={a.id}>{a.company} – {a.position}</option>{/each}
+        </select>
+        <button onclick={runScore} disabled={scoreAppId === null}>Score</button>
+      </div>
+    {/if}
+    {#if result}
+      <p class="big">ATS score: {result.score}/100 <small>(keywords {result.keyword_score}%)</small></p>
+      {#if result.missing.length}<p><strong>Missing:</strong> {result.missing.join(", ")}</p>{/if}
+      {#if result.matched.length}<p><strong>Matched:</strong> {result.matched.join(", ")}</p>{/if}
+      {#if result.format_issues.length}
+        <p><strong>Format issues:</strong></p>
+        <ul>{#each result.format_issues as i}<li>{i}</li>{/each}</ul>
+      {/if}
+    {/if}
+  </section>
 </main>
 
 <style>
@@ -114,5 +191,9 @@
   article { background: #fff; border-radius: 6px; padding: .6rem; margin-bottom: .5rem; cursor: grab; box-shadow: 0 1px 2px #0002; }
   footer { margin-top: .4rem; display: flex; gap: .5rem; }
   .link { background: none; color: #2563eb; padding: 0; }
+  .panel { margin-top: 1.5rem; min-height: 0; background: #fff; }
+  .row { display: flex; gap: .5rem; margin: .5rem 0; }
+  select { padding: .5rem; border-radius: 6px; border: 1px solid #c8ccd0; }
+  .big { font-size: 1.2rem; }
   .error { color: #b91c1c; }
 </style>

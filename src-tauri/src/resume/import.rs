@@ -52,21 +52,35 @@ pub fn docx_text(bytes: &[u8]) -> Result<String, ImportError> {
     zip.by_name("word/document.xml")
         .map_err(|e| ImportError::Parse(e.to_string()))?
         .read_to_string(&mut xml)?;
+    use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(&xml);
     let (mut out, mut in_t) = (String::new(), false);
     loop {
         match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(e)) if e.local_name().as_ref() == b"t" => in_t = true,
-            Ok(quick_xml::events::Event::End(e)) => match e.local_name().as_ref() {
-                b"t" => in_t = false,
-                b"p" => out.push('\n'),
+            Ok(Event::Start(e)) if e.local_name().as_ref() == "t" => in_t = true,
+            Ok(Event::End(e)) => match e.local_name().as_ref() {
+                "t" => in_t = false,
+                "p" => out.push('\n'),
                 _ => {}
             },
-            Ok(quick_xml::events::Event::Empty(e)) if matches!(e.local_name().as_ref(), b"br" | b"tab") => out.push(' '),
-            Ok(quick_xml::events::Event::Text(t)) if in_t => {
-                out.push_str(&t.decode().map_err(|e| ImportError::Parse(e.to_string()))?)
+            Ok(Event::Empty(e)) if matches!(e.local_name().as_ref(), "br" | "tab") => out.push(' '),
+            Ok(Event::Text(t)) if in_t => out.push_str(&t.xml10_content()),
+            // Entities such as &amp; arrive as separate events.
+            Ok(Event::GeneralRef(r)) if in_t => {
+                if let Ok(Some(c)) = r.resolve_char_ref() {
+                    out.push(c);
+                } else {
+                    match &*r {
+                        "amp" => out.push('&'),
+                        "lt" => out.push('<'),
+                        "gt" => out.push('>'),
+                        "quot" => out.push('"'),
+                        "apos" => out.push('\''),
+                        _ => {}
+                    }
+                }
             }
-            Ok(quick_xml::events::Event::Eof) => break,
+            Ok(Event::Eof) => break,
             Err(e) => return Err(ImportError::Parse(e.to_string())),
             _ => {}
         }
@@ -85,10 +99,10 @@ mod tests {
         {
             let mut z = zip::ZipWriter::new(&mut buf);
             z.start_file("word/document.xml", zip::write::SimpleFileOptions::default()).unwrap();
-            z.write_all(br#"<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>Experience</w:t></w:r></w:p><w:p><w:r><w:t>Rust </w:t></w:r><w:r><w:t>dev</w:t></w:r></w:p></w:body></w:document>"#).unwrap();
+            z.write_all(br#"<w:document xmlns:w="x"><w:body><w:p><w:r><w:t>Experience</w:t></w:r></w:p><w:p><w:r><w:t>Rust &amp; </w:t></w:r><w:r><w:t>dev</w:t></w:r></w:p></w:body></w:document>"#).unwrap();
             z.finish().unwrap();
         }
-        assert_eq!(docx_text(&buf.into_inner()).unwrap(), "Experience\nRust dev");
+        assert_eq!(docx_text(&buf.into_inner()).unwrap(), "Experience\nRust & dev");
     }
 
     #[test]
