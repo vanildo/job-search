@@ -6,10 +6,19 @@
   import ThemeToggle from "#lib/ThemeToggle.svelte";
   import TailorPanel from "#lib/TailorPanel.svelte";
   import ApplicationModal from "#lib/ApplicationModal.svelte";
+  import DashboardPanel from "#lib/DashboardPanel.svelte";
+  import RemindersPanel from "#lib/RemindersPanel.svelte";
+  import SettingsPanel from "#lib/SettingsPanel.svelte";
   import { STATUSES, type App } from "#lib/types.ts";
   import { formatDate, formatDateTime, formatRelative } from "#lib/time.ts";
 
 
+
+  const TABS = ["Board", "Dashboard", "Resumes", "Settings"] as const;
+  let tab = $state<(typeof TABS)[number]>("Board");
+  // Bumped whenever data the dashboard or reminder list shows may have changed.
+  let dataVersion = $state(0);
+  const bump = () => dataVersion++;
 
   let apps = $state<App[]>([]);
   let selectedId = $state<number | null>(null);
@@ -29,7 +38,7 @@
   let dragId: number | null = null;
 
   async function load() {
-    try { apps = await invoke<App[]>("list_applications"); }
+    try { apps = await invoke<App[]>("list_applications"); bump(); }
     catch (e) { error = String(e); }
   }
 
@@ -174,6 +183,22 @@
     <ThemeToggle />
   </header>
 
+  <div class="tabs" role="tablist" aria-label="Sections">
+    {#each TABS as name}
+      <button role="tab" aria-selected={tab === name} class={{ active: tab === name }} onclick={() => (tab = name)}>{name}</button>
+    {/each}
+  </div>
+
+  {#if error || notice}
+    <div class={["banner", error && "bad"]} role="status">
+      <span>{error || notice}</span>
+      <button class="link" onclick={() => { error = ""; notice = ""; }} aria-label="Dismiss">✕</button>
+    </div>
+  {/if}
+
+  {#if tab === "Board"}
+  <RemindersPanel version={dataVersion} onopen={(id) => (selectedId = id)} onchanged={bump} />
+
   <form class="addform" onsubmit={add}>
     <div class="row">
       <input placeholder="Company" bind:value={form.company} />
@@ -212,13 +237,6 @@
     {#if formError}<p class="error">{formError}</p>{/if}
   </form>
 
-  {#if error || notice}
-    <div class={["banner", error && "bad"]} role="status">
-      <span>{error || notice}</span>
-      <button class="link" onclick={() => { error = ""; notice = ""; }} aria-label="Dismiss">✕</button>
-    </div>
-  {/if}
-
   <div class="board">
     {#each STATUSES as status}
       <section role="list"
@@ -244,7 +262,9 @@
       </section>
     {/each}
   </div>
-
+  {:else if tab === "Dashboard"}
+    <DashboardPanel version={dataVersion} />
+  {:else if tab === "Resumes"}
   <section class="panel">
     <h2>Resumes &amp; ATS score</h2>
     <div class="row">
@@ -291,14 +311,20 @@
   </section>
 
   <TailorPanel {apps} {resumes} />
+  {:else}
+    <SettingsPanel />
+  {/if}
 
   {#if selected}
-    <ApplicationModal app={selected} onclose={() => (selectedId = null)} onchanged={load} />
+    <ApplicationModal app={selected} onclose={() => (selectedId = null)} onchanged={load} onreminders={bump} />
   {/if}
 </main>
 
 <style>
   main { padding: 1rem; }
+  .tabs { display: flex; gap: .25rem; border-bottom: 1px solid var(--border); margin-bottom: 1rem; }
+  .tabs button { background: none; border: 0; border-bottom: 2px solid transparent; padding: .5rem .9rem; color: var(--muted); cursor: pointer; font: inherit; }
+  .tabs button.active { color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }
   header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; }
   h1 { margin: 0; }
   form { display: flex; gap: .5rem; margin-bottom: 1rem; }

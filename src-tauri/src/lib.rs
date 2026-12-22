@@ -1,9 +1,13 @@
 mod ai;
 mod db;
+mod export;
+mod reminders;
 mod resume;
+mod stats;
 mod sources;
 
-use db::{Application, DbError, NewApplication, Resume, ResumeVersion, StatusChange, Store, UpdateApplication};
+use db::{Application, DbError, NewApplication, Reminder, Resume, ResumeVersion, StatusChange, Store, UpdateApplication};
+use tauri_plugin_notification::NotificationExt;
 use tauri::{Manager, State};
 
 #[tauri::command]
@@ -21,9 +25,59 @@ fn set_status(db: State<Store>, id: i64, status: String) -> Result<Application, 
     db.set_status(id, &status)
 }
 
+fn load_mcp_config(db: &Store) -> sources::mcp::McpConfig {
+    db.get_setting(sources::mcp::SETTING_KEY)
+        .ok()
+        .flatten()
+        .and_then(|json| serde_json::from_str(&json).ok())
+        .unwrap_or_default()
+}
+
+/// Read a job from its public page; for LinkedIn links, fall back to the opt-in MCP server when the page
+/// fails or has no description.
 #[tauri::command]
-async fn import_job(url: String) -> Result<sources::JobData, sources::SourceError> {
-    sources::fetch_job(&url).await
+async fn import_job(db: State<'_, Store>, url: String) -> Result<sources::JobData, sources::SourceError> {
+    let cfg = load_mcp_config(&db);
+    let mcp = cfg.is_usable().then(|| sources::mcp::McpSource { cfg, env: sources::mcp::load_env() });
+    sources::import(&sources::WebSource, mcp.as_ref(), &url).await
+}
+
+/// Settings for the optional MCP source. Secret values are never sent to the UI.
+#[derive(serde::Serialize)]
+struct McpSettings {
+    config: sources::mcp::McpConfig,
+    /// One `KEY=********` line per stored variable.
+    env_text: String,
+}
+
+#[tauri::command]
+fn get_mcp_config(db: State<Store>) -> McpSettings {
+    let env_text = sources::mcp::load_env().iter().map(|(k, _)| format!("{k}={}", sources::mcp::MASK)).collect::<Vec<_>>().join("\n");
+    McpSettings { config: load_mcp_config(&db), env_text }
+}
+
+#[tauri::command]
+fn save_mcp_config(db: State<Store>, config: sources::mcp::McpConfig, env_text: String) -> Result<(), String> {
+    if config.enabled && config.command.trim().is_empty() {
+        return Err("enter the command that starts the MCP server before turning it on".into());
+    }
+    if config.tool.trim().is_empty() || config.id_argument.trim().is_empty() {
+        return Err("the tool name and the id argument name are required".into());
+    }
+    if !(5..=600).contains(&config.timeout_secs) {
+        return Err("the timeout must be between 5 and 600 seconds".into());
+    }
+    let env = sources::mcp::parse_env_text(&env_text, &sources::mcp::load_env()).map_err(|e| e.to_string())?;
+    sources::mcp::save_env(&env).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string(&config).map_err(|e| e.to_string())?;
+    db.set_setting(sources::mcp::SETTING_KEY, &json).map_err(|e| e.to_string())
+}
+
+/// Start the saved server and list its tools, whether or not it is switched on.
+#[tauri::command]
+async fn test_mcp(db: State<'_, Store>) -> Result<sources::mcp::TestReport, String> {
+    let cfg = load_mcp_config(&db);
+    sources::mcp::test_connection(&cfg, &sources::mcp::load_env()).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -190,16 +244,90 @@ fn api_key_status() -> ai::KeySource {
     ai::key_source()
 }
 
+// ---- Phase 4: dashboard, reminders, export ----
+
+const DEFAULT_WEEKLY_GOAL: u32 = 5;
+
+fn weekly_goal(db: &Store) -> u32 {
+    db.get_setting("weekly_goal").ok().flatten().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_WEEKLY_GOAL)
+}
+
+#[tauri::command]
+fn dashboard_stats(db: State<Store>) -> Result<stats::Stats, DbError> {
+    let apps = db.list()?;
+    let history = db.all_history()?;
+    Ok(stats::compute(&apps, &history, chrono::Utc::now(), weekly_goal(&db)))
+}
+
+#[tauri::command]
+fn set_weekly_goal(db: State<Store>, goal: u32) -> Result<(), DbError> {
+    if goal == 0 || goal > 1000 {
+        return Err(DbError::Invalid("the weekly goal must be between 1 and 1000".into()));
+    }
+    db.set_setting("weekly_goal", &goal.to_string())
+}
+
+#[tauri::command]
+fn list_reminders(db: State<Store>, open_only: bool) -> Result<Vec<Reminder>, DbError> {
+    db.list_reminders(open_only)
+}
+
+#[tauri::command]
+fn add_reminder(db: State<Store>, application_id: i64, due_at: String, note: String) -> Result<Reminder, DbError> {
+    db.add_reminder(application_id, &due_at, &note)
+}
+
+#[tauri::command]
+fn set_reminder_done(db: State<Store>, id: i64, done: bool) -> Result<(), DbError> {
+    db.set_reminder_done(id, done)
+}
+
+#[tauri::command]
+fn delete_reminder(db: State<Store>, id: i64) -> Result<(), DbError> {
+    db.delete_reminder(id)
+}
+
+/// Write all opportunities to a CSV file. Returns the path written.
+#[tauri::command]
+fn export_csv(db: State<Store>, path: String) -> Result<String, String> {
+    let mut target = expand_home(path.trim());
+    if target.as_os_str().is_empty() {
+        return Err("enter a file path to export to".into());
+    }
+    if target.extension().and_then(|e| e.to_str()) != Some("csv") {
+        target.set_extension("csv");
+    }
+    let csv = export::applications_csv(&db.list().map_err(|e| e.to_string())?);
+    std::fs::write(&target, csv).map_err(|e| format!("could not write {}: {e}", target.display()))?;
+    Ok(target.display().to_string())
+}
+
+/// Copy the whole database to a file. Returns the path written.
+#[tauri::command]
+fn backup_database(db: State<Store>, path: String) -> Result<String, String> {
+    let target = expand_home(path.trim());
+    if target.as_os_str().is_empty() {
+        return Err("enter a file path for the backup".into());
+    }
+    db.backup_to(&target).map_err(|e| e.to_string())?;
+    Ok(target.display().to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
             let store: Store = db::open_from_env(&dir)?;
-            app.manage(store);
+            app.manage(store.clone());
+            let handle = app.handle().clone();
+            reminders::spawn_notifier(store, move |title, body| {
+                handle.notification().builder().title(title).body(body).show().is_ok()
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -210,6 +338,9 @@ pub fn run() {
             update_application,
             application_history,
             import_job,
+            get_mcp_config,
+            save_mcp_config,
+            test_mcp,
             list_resumes,
             import_resume,
             save_resume,
@@ -223,7 +354,15 @@ pub fn run() {
             export_version,
             save_api_key,
             clear_api_key,
-            api_key_status
+            api_key_status,
+            dashboard_stats,
+            set_weekly_goal,
+            list_reminders,
+            add_reminder,
+            set_reminder_done,
+            delete_reminder,
+            export_csv,
+            backup_database
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

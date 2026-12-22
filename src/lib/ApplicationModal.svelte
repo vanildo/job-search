@@ -3,9 +3,45 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { onMount } from "svelte";
   import { STATUSES, type App, type StatusChange } from "#lib/types.ts";
-  import { formatDateTime, formatRelative } from "#lib/time.ts";
+  import { formatDateTime, formatRelative, localInputValue, localInputToIso } from "#lib/time.ts";
 
-  let { app, onclose, onchanged }: { app: App; onclose: () => void; onchanged: () => void | Promise<void> } = $props();
+  type Reminder = { id: number; application_id: number; due_at: string; note: string; done: boolean };
+
+  let { app, onclose, onchanged, onreminders = () => {} }: {
+    app: App; onclose: () => void; onchanged: () => void | Promise<void>; onreminders?: () => void;
+  } = $props();
+
+  let reminders = $state<Reminder[]>([]);
+  let remDue = $state(localInputValue(3));
+  let remNote = $state("");
+
+  async function loadReminders() {
+    try {
+      const all = await invoke<Reminder[]>("list_reminders", { openOnly: false });
+      reminders = all.filter((r) => r.application_id === app.id);
+    } catch (e) { error = String(e); }
+  }
+
+  async function addReminder(e: Event) {
+    e.preventDefault();
+    error = "";
+    try {
+      await invoke("add_reminder", { applicationId: app.id, dueAt: localInputToIso(remDue), note: remNote });
+      remNote = "";
+      await loadReminders();
+      onreminders();
+    } catch (err) { error = String(err instanceof Error ? err.message : err); }
+  }
+
+  async function finishReminder(id: number, done: boolean) {
+    try { await invoke("set_reminder_done", { id, done }); await loadReminders(); onreminders(); }
+    catch (e) { error = String(e); }
+  }
+
+  async function dropReminder(id: number) {
+    try { await invoke("delete_reminder", { id }); await loadReminders(); onreminders(); }
+    catch (e) { error = String(e); }
+  }
 
   let dialog: HTMLDialogElement;
   let editing = $state(false);
@@ -16,6 +52,7 @@
   let draft = $state({ company: "", position: "", url: "", location: "", salary: "", notes: "", job_description: "" });
 
   onMount(() => {
+    loadReminders();
     dialog.showModal();
   });
 
@@ -145,6 +182,24 @@
       <pre>{app.notes}</pre>
     {/if}
 
+    <h3>Reminders</h3>
+    {#if reminders.length}
+      <ul class="reminders">
+        {#each reminders as r (r.id)}
+          <li class={{ done: r.done }}>
+            <input type="checkbox" checked={r.done} onchange={(e) => finishReminder(r.id, e.currentTarget.checked)} aria-label="Done" />
+            <span>{formatDateTime(r.due_at)}{#if r.note} · {r.note}{/if}</span>
+            <button class="icon" onclick={() => dropReminder(r.id)} aria-label="Delete reminder">✕</button>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    <form class="remform" onsubmit={addReminder}>
+      <input type="datetime-local" bind:value={remDue} required aria-label="Remind me at" />
+      <input placeholder="Note (optional), e.g. email the recruiter" bind:value={remNote} />
+      <button type="submit">Add reminder</button>
+    </form>
+
     <h3>History</h3>
     <ol class="timeline">
       {#each history as h}
@@ -163,6 +218,12 @@
 </dialog>
 
 <style>
+  .reminders { list-style: none; margin: 0 0 .5rem; padding: 0; display: flex; flex-direction: column; gap: .3rem; }
+  .reminders li { display: flex; gap: .5rem; align-items: center; }
+  .reminders li.done span { text-decoration: line-through; color: var(--muted); }
+  .reminders li span { flex: 1; }
+  .remform { display: flex; gap: .5rem; flex-wrap: wrap; }
+  .remform input[placeholder] { flex: 1; min-width: 12rem; }
   dialog {
     width: min(720px, 94vw);
     max-height: 90vh;

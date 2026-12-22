@@ -41,3 +41,17 @@ export function formatRelative(iso: string | null | undefined, now: number = Dat
   }
   return rtf.format(Math.round(seconds / 60), "minute");
 }
+
+/** Value for an `<input type="datetime-local">`, `days` from now at the given local hour. */
+export function localInputValue(days: number, hour = 9, from: Date = new Date()): string {
+  const d = new Date(from.getFullYear(), from.getMonth(), from.getDate() + days, hour, 0, 0);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** A `datetime-local` value is in the user's time zone; the backend wants UTC ISO 8601. */
+export function localInputToIso(value: string): string {
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) throw new Error("Pick a valid date and time.");
+  return d.toISOString();
+}

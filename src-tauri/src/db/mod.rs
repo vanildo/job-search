@@ -78,6 +78,19 @@ pub struct StatusChange {
     pub changed_at: String,
 }
 
+/// A follow-up reminder. `due_at` is UTC ISO 8601.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Reminder {
+    pub id: i64,
+    pub application_id: i64,
+    pub company: String,
+    pub position: String,
+    pub due_at: String,
+    pub note: String,
+    pub done: bool,
+    pub notified: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct NewApplication {
     pub company: String,
@@ -122,7 +135,9 @@ pub trait Repository: Send + Sync {
     fn update(&self, id: i64, u: UpdateApplication) -> Result<Application, DbError>;
     /// Status timeline, oldest first.
     fn history(&self, id: i64) -> Result<Vec<StatusChange>, DbError>;
-    #[allow(dead_code)] // used by tests; will back the dashboard
+    /// Every status change of every application, as `(application_id, change)`, oldest first.
+    fn all_history(&self) -> Result<Vec<(i64, StatusChange)>, DbError>;
+    #[allow(dead_code)] // used by tests
     fn history_len(&self, id: i64) -> Result<i64, DbError>;
 
     /// The first resume added becomes the base resume.
@@ -132,6 +147,22 @@ pub trait Repository: Send + Sync {
     fn update_resume(&self, id: i64, name: &str, content: &str) -> Result<Resume, DbError>;
     fn set_base_resume(&self, id: i64) -> Result<(), DbError>;
     fn delete_resume(&self, id: i64) -> Result<(), DbError>;
+
+    /// Write a consistent copy of the whole database to `path`, replacing any file already there.
+    fn backup_to(&self, _path: &Path) -> Result<(), DbError> {
+        Err(DbError::Invalid("backup is not supported by this database backend".into()))
+    }
+
+    fn get_setting(&self, key: &str) -> Result<Option<String>, DbError>;
+    fn set_setting(&self, key: &str, value: &str) -> Result<(), DbError>;
+
+    /// `due_at` is a UTC ISO 8601 timestamp. A blank `note` is allowed.
+    fn add_reminder(&self, application_id: i64, due_at: &str, note: &str) -> Result<Reminder, DbError>;
+    /// Soonest first. With `open_only`, reminders marked done are left out.
+    fn list_reminders(&self, open_only: bool) -> Result<Vec<Reminder>, DbError>;
+    fn set_reminder_done(&self, id: i64, done: bool) -> Result<(), DbError>;
+    fn mark_reminder_notified(&self, id: i64) -> Result<(), DbError>;
+    fn delete_reminder(&self, id: i64) -> Result<(), DbError>;
 
     fn save_version(&self, application_id: i64, resume_id: Option<i64>, content: &str, ats_score: i64) -> Result<ResumeVersion, DbError>;
     fn get_version(&self, id: i64) -> Result<ResumeVersion, DbError>;
@@ -152,6 +183,18 @@ pub(crate) fn to_iso(raw: &str) -> String {
         s.push('Z');
     }
     s
+}
+
+/// Parse an ISO 8601 timestamp (with or without an offset or `Z`) and return it as UTC in the database's
+/// `YYYY-MM-DD HH:MM:SS` form.
+pub(crate) fn to_db_utc(iso: &str) -> Result<String, DbError> {
+    let iso = iso.trim();
+    let utc = chrono::DateTime::parse_from_rfc3339(iso)
+        .map(|d| d.with_timezone(&chrono::Utc).naive_utc())
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(iso.trim_end_matches('Z'), "%Y-%m-%dT%H:%M:%S"))
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(iso.trim_end_matches('Z'), "%Y-%m-%dT%H:%M"))
+        .map_err(|_| DbError::Invalid(format!("'{iso}' is not a valid date and time")))?;
+    Ok(utc.format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
 /// Trim an optional text field; blank becomes `None`.
@@ -316,7 +359,33 @@ pub(crate) mod conformance {
         db.delete_resume(r1.id).unwrap();
         assert_eq!(db.list_resumes().unwrap().len(), 1);
 
+        // settings
+        assert_eq!(db.get_setting("weekly_goal").unwrap(), None);
+        db.set_setting("weekly_goal", "5").unwrap();
+        db.set_setting("weekly_goal", "7").unwrap();
+        assert_eq!(db.get_setting("weekly_goal").unwrap().as_deref(), Some("7"));
+
         let app = db.add(new("Globex")).unwrap();
+
+        // reminders
+        let late = db.add_reminder(app.id, "2026-12-30T09:00:00Z", "follow up").unwrap();
+        let soon = db.add_reminder(app.id, "2026-12-24T12:30:00-03:00", "").unwrap();
+        assert_eq!(soon.due_at, "2026-12-24T15:30:00Z", "offsets are converted to UTC");
+        assert_eq!((soon.company.as_str(), soon.position.as_str()), ("Globex", "Rust Engineer"));
+        assert!(!soon.done && !soon.notified);
+        let ids: Vec<i64> = db.list_reminders(true).unwrap().into_iter().map(|r| r.id).collect();
+        assert_eq!(ids, vec![soon.id, late.id], "soonest first");
+        db.set_reminder_done(soon.id, true).unwrap();
+        db.mark_reminder_notified(late.id).unwrap();
+        assert_eq!(db.list_reminders(true).unwrap().len(), 1);
+        let all = db.list_reminders(false).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().find(|r| r.id == late.id).unwrap().notified);
+        assert!(matches!(db.add_reminder(app.id, "next tuesday", ""), Err(DbError::Invalid(_))));
+        db.delete_reminder(late.id).unwrap();
+        assert_eq!(db.list_reminders(false).unwrap().len(), 1);
+        db.add_reminder(app.id, "2026-12-31T00:00:00Z", "gone with the app").unwrap();
+
         let v1 = db.save_version(app.id, Some(r2.id), "first", 40).unwrap();
         let v2 = db.save_version(app.id, None, "second", 75).unwrap();
         assert_eq!((v1.application_id, v1.ats_score, v1.resume_id), (app.id, 40, Some(r2.id)));
@@ -328,12 +397,21 @@ pub(crate) mod conformance {
         assert!(db.list_versions(app.id + 999).unwrap().is_empty());
         db.delete(app.id).unwrap();
         assert!(db.list_versions(app.id).unwrap().is_empty(), "deleting an application removes its versions");
+        assert!(db.list_reminders(false).unwrap().is_empty(), "deleting an application removes its reminders");
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn db_utc_accepts_common_iso_forms() {
+        assert_eq!(to_db_utc("2026-12-24T15:30:00Z").unwrap(), "2026-12-24 15:30:00");
+        assert_eq!(to_db_utc("2026-12-24T12:30:00-03:00").unwrap(), "2026-12-24 15:30:00");
+        assert_eq!(to_db_utc("2026-12-24T15:30").unwrap(), "2026-12-24 15:30:00");
+        assert!(to_db_utc("tomorrow").is_err());
+    }
 
     #[test]
     fn timestamps_become_iso_utc() {

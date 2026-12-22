@@ -1,3 +1,5 @@
+pub mod mcp;
+
 use scraper::{Html, Selector};
 use serde::Serialize;
 use serde_json::Value;
@@ -22,6 +24,10 @@ pub enum SourceError {
     Http(#[from] reqwest::Error),
     #[error("the site refused the request (HTTP {0}). It probably requires a login or blocks automated access; fill the form by hand")]
     Blocked(u16),
+    #[error("{0}")]
+    Mcp(String),
+    #[error("{0}")]
+    Failed(String),
     #[error("no job details found on that page (it may need a login or load its content with JavaScript); fill the form by hand")]
     NotFound,
 }
@@ -29,6 +35,55 @@ pub enum SourceError {
 impl Serialize for SourceError {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(&self.to_string())
+    }
+}
+
+/// Where a job can be read from. The web source reads the public page; the MCP source asks a configured server.
+#[allow(async_fn_in_trait)]
+pub trait JobSource {
+    async fn fetch(&self, url: &str) -> Result<JobData, SourceError>;
+}
+
+pub struct WebSource;
+
+impl JobSource for WebSource {
+    async fn fetch(&self, url: &str) -> Result<JobData, SourceError> {
+        fetch_job(url).await
+    }
+}
+
+/// The MCP server is only asked about LinkedIn links.
+fn is_linkedin(url: &str) -> bool {
+    reqwest::Url::parse(url.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h == "linkedin.com" || h.ends_with(".linkedin.com")))
+        .unwrap_or(false)
+}
+
+fn has_description(job: &JobData) -> bool {
+    job.job_description.as_deref().is_some_and(|d| !d.trim().is_empty())
+}
+
+/// Read a job from the public page first. Only when that fails, or finds no description, and the link is a
+/// LinkedIn one, ask the optional second source. Anything the second source lacks is filled from the page.
+pub async fn import<W: JobSource, M: JobSource>(web: &W, second: Option<&M>, url: &str) -> Result<JobData, SourceError> {
+    let first = web.fetch(url).await;
+    if let Ok(job) = &first {
+        if has_description(job) {
+            return first;
+        }
+    }
+    let Some(second) = second.filter(|_| is_linkedin(url)) else { return first };
+    match (first, second.fetch(url).await) {
+        (Ok(page), Ok(mut via)) => {
+            if via.company.is_empty() { via.company = page.company; }
+            if via.position.is_empty() { via.position = page.position; }
+            via.partial = via.company.is_empty() || via.position.is_empty();
+            Ok(via)
+        }
+        (Err(_), Ok(via)) => Ok(via),
+        (Ok(page), Err(_)) => Ok(page), // the page had a title but no description; keep it and let the user paste one
+        (Err(page_err), Err(mcp_err)) => Err(SourceError::Failed(format!("{page_err}. The LinkedIn MCP server also failed: {mcp_err}"))),
     }
 }
 
@@ -439,6 +494,59 @@ trabalhando com times de produto em projetos de longo prazo.";
         let mut job = JobData { job_description: Some(long.clone()), ..Default::default() };
         enrich_description(&html, &mut job);
         assert_eq!(job.job_description.as_deref(), Some(long.as_str()));
+    }
+
+    struct Fake(Result<JobData, String>);
+    impl JobSource for Fake {
+        async fn fetch(&self, _: &str) -> Result<JobData, SourceError> {
+            self.0.clone().map_err(SourceError::Mcp)
+        }
+    }
+
+    fn job(company: &str, position: &str, desc: Option<&str>) -> JobData {
+        JobData { company: company.into(), position: position.into(), job_description: desc.map(String::from), ..Default::default() }
+    }
+
+    const LI: &str = "https://www.linkedin.com/jobs/view/4504060461/";
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_complete_page_never_calls_the_second_source() {
+        let web = Fake(Ok(job("A", "B", Some("full text"))));
+        let mcp = Fake(Err("must not be called".into()));
+        assert_eq!(import(&web, Some(&mcp), LI).await.unwrap().company, "A");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_second_source_fills_in_a_missing_description_and_keeps_page_fields() {
+        let web = Fake(Ok(job("PageCo", "PageTitle", None)));
+        let mcp = Fake(Ok(job("", "", Some("from mcp"))));
+        let j = import(&web, Some(&mcp), LI).await.unwrap();
+        assert_eq!((j.company.as_str(), j.position.as_str()), ("PageCo", "PageTitle"));
+        assert_eq!(j.job_description.as_deref(), Some("from mcp"));
+        assert!(!j.partial);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_second_source_rescues_a_blocked_page() {
+        let web = Fake(Err("blocked".into()));
+        let mcp = Fake(Ok(job("C", "P", Some("d"))));
+        assert_eq!(import(&web, Some(&mcp), LI).await.unwrap().position, "P");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn non_linkedin_links_and_disabled_sources_use_only_the_page() {
+        let web = Fake(Err("blocked".into()));
+        let mcp = Fake(Ok(job("C", "P", Some("d"))));
+        assert!(import(&web, Some(&mcp), "https://example.com/job/1").await.is_err());
+        assert!(import::<_, Fake>(&web, None, LI).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn when_both_fail_the_error_says_so_and_a_failed_second_source_keeps_the_page_result() {
+        let both = import(&Fake(Err("page down".into())), Some(&Fake(Err("no login".into()))), LI).await.unwrap_err().to_string();
+        assert!(both.contains("page down") && both.contains("no login"), "{both}");
+        let kept = import(&Fake(Ok(job("A", "B", None))), Some(&Fake(Err("no login".into()))), LI).await.unwrap();
+        assert_eq!(kept.position, "B");
     }
 
     #[test]

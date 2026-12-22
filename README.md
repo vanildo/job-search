@@ -11,7 +11,7 @@ A personal, local-first desktop app for tracking job applications. It records ea
 | 1 | Scaffold, database migrations, application CRUD, kanban board, import from a job link | Built. Rust tests pass; the GUI has not been run by hand |
 | 2 | Resume import (PDF, DOCX, MD, TXT), local ATS scoring, base-resume management | Built. Rust tests pass; the GUI has not been run by hand |
 | 3 | Claude rewriting with diff review, resume versions per application, DOCX/PDF export | Built. Rust tests pass (Claude calls are mocked); not yet run against the live API or in the GUI |
-| 4 | Opt-in LinkedIn MCP client, dashboard, reminders | Planned |
+| 4 | Opt-in LinkedIn MCP client, dashboard, reminders | Implemented, not yet run in the GUI |
 | 5 | The app's own MCP server, Gmail status sync | Planned |
 
 ## Development
@@ -65,7 +65,7 @@ DuckDB is opt-in at build time: `cargo build --features duckdb-backend`. It comp
 
 **Insights and data**
 - Dashboard: funnel conversion, response rate by source, time in each stage, weekly application goal.
-- CSV and Parquet export, and a backup of the database file.
+- CSV export and a backup of the database file.
 
 ### LinkedIn caveat
 
@@ -369,11 +369,13 @@ Each phase ends with passing tests and a manual check in `npm run tauri dev`.
 - Commands: `suggest_changes`, `preview_changes`, `save_version`, `list_versions`, `export_version`, `save_api_key`, `clear_api_key`, `api_key_status`.
 - **Still to do:** run against the live API, a file picker for export paths, cover letter and interview prep, refusal fallbacks (the SDK's fallback middleware only covers the beta endpoint, which the structured-output call doesn't use), and PDF output for non-Latin-1 characters (they print as `?`).
 
-### Phase 4: LinkedIn (opt-in), dashboard, reminders
-- `JobSource` trait with three implementations: JSON-LD fetch, MCP adapter, manual.
-- MCP client (`rmcp`) configured with a server command in settings; off by default.
-- Dashboard queries in DuckDB: funnel, response rate by source, time in stage.
-- `reminders` table and desktop notifications; CSV and Parquet export; database backup.
+### Phase 4: LinkedIn (opt-in), dashboard, reminders (implemented)
+- `JobSource` trait (`sources/mod.rs`) with the public-page source and the MCP source. `sources::import` reads the page first and asks the MCP server only for LinkedIn links when the page failed or had no description; fields the server lacks are filled from the page.
+- MCP client (`sources/mcp.rs`, `rmcp` over stdio). Off by default. Command, arguments, tool name (`get_job_details`) and id argument (`job_id`) are all settings, because community servers differ. Environment variables (often a session cookie) live in the OS keyring, never in the database, and the UI only ever sees `KEY=********`. A "test connection" action lists the server's tools. Tests run against a fake MCP server (`tests/fixtures/fake_mcp_server.py`, needs `python3`; the tests skip when it is missing).
+- Dashboard (`stats/`): pure functions over applications and status history, so they work on any backend. Funnel (a skipped stage still counts as reached), response rate overall and by source, average days per stage, applications per week against a weekly goal.
+- Reminders: `reminders` and `settings` tables, a list on the board, a section in the opportunity modal, and a 30-second background loop (`reminders.rs`) that shows desktop notifications through `tauri-plugin-notification` and marks them notified only after they were shown.
+- Export: CSV (cells starting with `=`, `+`, `-` or `@` get a leading apostrophe) and a database backup (`VACUUM INTO`, SQLite only). Parquet was dropped: it needs DuckDB.
+- **Still to do:** run the GUI end to end, try a real LinkedIn MCP server, compile the DuckDB backend with the new methods (`backup_to` is not implemented there), and a file picker for the export paths.
 
 ### Phase 5: own MCP server and email sync
 - Expose tracker tools over MCP (list, add, set status, score).
