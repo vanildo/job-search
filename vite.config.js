@@ -1,12 +1,15 @@
 import { defineConfig } from "vite";
 import { sveltekit } from "@sveltejs/kit/vite";
+// Tauri has no Node.js server, so SvelteKit runs as a static single-page app (SPA mode).
+// See: https://v2.tauri.app/start/frontend/sveltekit/
+import adapter from "@sveltejs/adapter-static";
 // @ts-expect-error type error without @types/node package
 import process from "node:process";
 const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  plugins: [sveltekit()],
+  plugins: [sveltekit({ adapter: adapter({ fallback: "index.html" }) })],
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

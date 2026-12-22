@@ -42,8 +42,9 @@ DuckDB is opt-in at build time: `cargo build --features duckdb-backend`. It comp
 **Tracking**
 - Light, dark and automatic (follow the OS) themes, switched from the header and remembered between runs.
 - Kanban board with 8 statuses: Saved, Applied, Screening, Interview, Offer, Rejected, Withdrawn, Ghosted.
-- Status history for every change.
-- Import from a job link by reading the page's schema.org `JobPosting` data.
+- Status history for every change, shown as a timeline in the opportunity window.
+- Click a card to open a window with every detail: view, edit (company, position, link, location, salary, description, notes), change status, open the link, or delete. Cards show when they were last updated ("3 days ago", full date on hover) and when you applied.
+- Import from a job link by reading the page's schema.org `JobPosting` data, falling back to the page title and description. If the import fails, the form opens its manual fields (location, salary, pasted job description, notes) with the link kept, so the opportunity can still be added.
 - Duplicate detection by URL and by company plus title.
 - Follow-up reminders as desktop notifications.
 - Quick add from the clipboard URL through a tray icon or global hotkey.
@@ -137,6 +138,7 @@ erDiagram
         varchar source
         varchar status
         timestamp applied_at
+        timestamp created_at
         varchar salary
         varchar location
         varchar notes

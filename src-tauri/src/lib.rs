@@ -3,7 +3,7 @@ mod db;
 mod resume;
 mod sources;
 
-use db::{Application, DbError, NewApplication, Resume, ResumeVersion, Store};
+use db::{Application, DbError, NewApplication, Resume, ResumeVersion, StatusChange, Store, UpdateApplication};
 use tauri::{Manager, State};
 
 #[tauri::command]
@@ -27,6 +27,16 @@ async fn import_job(url: String) -> Result<sources::JobData, sources::SourceErro
 }
 
 #[tauri::command]
+fn update_application(db: State<Store>, id: i64, update: UpdateApplication) -> Result<Application, DbError> {
+    db.update(id, update)
+}
+
+#[tauri::command]
+fn application_history(db: State<Store>, id: i64) -> Result<Vec<StatusChange>, DbError> {
+    db.history(id)
+}
+
+#[tauri::command]
 fn delete_application(db: State<Store>, id: i64) -> Result<(), DbError> {
     db.delete(id)
 }
@@ -38,10 +48,29 @@ fn list_resumes(db: State<Store>) -> Result<Vec<Resume>, DbError> {
 
 #[tauri::command]
 fn import_resume(db: State<Store>, path: String) -> Result<Resume, String> {
-    let p = std::path::Path::new(&path);
-    let text = resume::import::import_file(p).map_err(|e| e.to_string())?;
-    let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("Resume");
-    db.add_resume(name, &text, Some(&path)).map_err(|e| e.to_string())
+    let path = expand_home(path.trim());
+    if path.as_os_str().is_empty() {
+        return Err("choose a resume file first".into());
+    }
+    if !path.is_file() {
+        return Err(format!("no file at {}", path.display()));
+    }
+    let text = resume::import::import_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if text.trim().is_empty() {
+        return Err(format!("no text could be read from {} (a scanned PDF needs OCR first)", path.display()));
+    }
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Resume");
+    db.add_resume(name, &text, Some(&path.display().to_string())).map_err(|e| e.to_string())
+}
+
+/// `~` and `~/x` mean the home directory; the webview doesn't expand them for us.
+fn expand_home(p: &str) -> std::path::PathBuf {
+    if p == "~" || p.starts_with("~/") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return std::path::Path::new(&home).join(p.trim_start_matches('~').trim_start_matches('/'));
+        }
+    }
+    std::path::PathBuf::from(p)
 }
 
 #[tauri::command]
@@ -132,7 +161,7 @@ fn export_version(db: State<Store>, version_id: i64, path: String, format: Strin
         "md" => ("md", v.content.clone().into_bytes()),
         other => return Err(format!("unsupported export format '{other}' (use docx, pdf or md)")),
     };
-    let mut target = std::path::PathBuf::from(path.trim());
+    let mut target = expand_home(path.trim());
     if target.as_os_str().is_empty() {
         return Err("enter a file path to export to".into());
     }
@@ -165,6 +194,7 @@ fn api_key_status() -> ai::KeySource {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&dir)?;
@@ -177,6 +207,8 @@ pub fn run() {
             add_application,
             set_status,
             delete_application,
+            update_application,
+            application_history,
             import_job,
             list_resumes,
             import_resume,
@@ -195,4 +227,18 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::expand_home;
+
+    #[test]
+    fn expands_home_only_for_tilde_paths() {
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap();
+        assert_eq!(expand_home("~/cv.pdf"), home.join("cv.pdf"));
+        assert_eq!(expand_home("~"), home.join(""));
+        assert_eq!(expand_home("/tmp/cv.pdf"), std::path::PathBuf::from("/tmp/cv.pdf"));
+        assert_eq!(expand_home("~user/cv.pdf"), std::path::PathBuf::from("~user/cv.pdf"));
+    }
 }

@@ -38,6 +38,7 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 anthropic = { version = "0.5.0", features = ["schemars"] }
 schemars = "1.2.3"
 keyring = "4.2.0"
+tauri-plugin-dialog = "2.9.0"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

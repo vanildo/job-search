@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { apply, nextMode, readMode, type ThemeMode } from "$lib/theme";
+  import { apply, nextMode, readMode, type ThemeMode } from "#lib/theme.ts";
 
   const LABEL: Record<ThemeMode, string> = { system: "Auto", light: "Light", dark: "Dark" };
   const ICON: Record<ThemeMode, string> = { system: "🖥️", light: "☀️", dark: "🌙" };

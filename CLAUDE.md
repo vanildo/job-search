@@ -26,6 +26,10 @@ Run from the repo root unless noted.
 
 ## Gotchas
 
+- Timestamps are stored as UTC without a zone and always leave the backend as ISO 8601 with `Z` (`db::to_iso`), so JavaScript parses them unambiguously. `src/lib/time.ts` formats them in the user's locale and time zone; don't format dates on the Rust side. Adding a column to an existing SQLite table needs a guard (see the `created_at` check in `SqliteRepo::init`), because SQLite has no `ADD COLUMN IF NOT EXISTS`.
+
+- SvelteKit 3: configuration lives in `vite.config.js` (`sveltekit({ adapter })`); there is no `svelte.config.js`. `$lib` is gone: import `#lib/...` (a `package.json` `imports` entry), and TypeScript files need their extension, for example `#lib/theme.ts`. `tsconfig.json` extends `$app/tsconfig`.
+
 - The Claude model is `claude-opus-5-6` (`Model::ClaudeOpus5_6`). Thinking can't be disabled and effort defaults to `medium` on it. Rust SDK has no tool runner or refusal middleware for non-beta calls.
 - `edition` in `src-tauri/Cargo.toml` is `2024`. `2026` is rejected by Cargo 1.100.
 - DuckDB reserves some words as identifiers. `at` broke a column, so the history column is `changed_at` in both backends.

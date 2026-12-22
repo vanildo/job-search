@@ -1,4 +1,4 @@
-use super::{validate_status, Application, DbError, NewApplication, Repository, Resume, ResumeVersion};
+use super::{clean, to_iso, validate_status, validate_update, Application, DbError, NewApplication, Repository, Resume, ResumeVersion, StatusChange, UpdateApplication};
 use rusqlite::{params, Connection};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -11,7 +11,7 @@ impl From<rusqlite::Error> for DbError {
 
 pub struct SqliteRepo(Mutex<Connection>);
 
-const APP_COLS: &str = "id, company, position, url, source, status, salary, location, notes, job_description";
+const APP_COLS: &str = "id, company, position, url, source, status, salary, location, notes, job_description, applied_at, COALESCE(created_at, updated_at), updated_at";
 const VERSION_COLS: &str = "id, application_id, resume_id, content, ats_score, created_at";
 const RESUME_COLS: &str = "id, name, content_md, file_path, is_base";
 
@@ -28,6 +28,14 @@ impl SqliteRepo {
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
         conn.execute_batch(include_str!("../../migrations/sqlite/001_init.sql"))?;
         conn.execute_batch(include_str!("../../migrations/sqlite/002_resume_versions.sql"))?;
+        let has_created_at: i64 = conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('applications') WHERE name = 'created_at'",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_created_at == 0 {
+            conn.execute_batch(include_str!("../../migrations/sqlite/003_created_at.sql"))?;
+        }
         Ok(SqliteRepo(Mutex::new(conn)))
     }
 
@@ -48,6 +56,9 @@ fn row_to_app(r: &rusqlite::Row) -> rusqlite::Result<Application> {
         location: r.get(7)?,
         notes: r.get(8)?,
         job_description: r.get(9)?,
+        applied_at: r.get::<_, Option<String>>(10)?.map(|s| to_iso(&s)),
+        created_at: to_iso(&r.get::<_, String>(11)?),
+        updated_at: to_iso(&r.get::<_, String>(12)?),
     })
 }
 
@@ -58,7 +69,7 @@ fn row_to_version(r: &rusqlite::Row) -> rusqlite::Result<ResumeVersion> {
         resume_id: r.get(2)?,
         content: r.get(3)?,
         ats_score: r.get(4)?,
-        created_at: r.get(5)?,
+        created_at: to_iso(&r.get::<_, String>(5)?),
     })
 }
 
@@ -71,8 +82,8 @@ impl Repository for SqliteRepo {
         let mut conn = self.conn()?;
         let tx = conn.transaction()?;
         let id: i64 = tx.query_row(
-            "INSERT INTO applications (company, position, url, source, salary, location, notes, job_description)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+            "INSERT INTO applications (company, position, url, source, salary, location, notes, job_description, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) RETURNING id",
             params![
                 n.company, n.position, n.url,
                 n.source.unwrap_or_else(|| "manual".into()),
@@ -128,6 +139,28 @@ impl Repository for SqliteRepo {
         tx.execute("DELETE FROM applications WHERE id = ?", params![id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    fn update(&self, id: i64, u: UpdateApplication) -> Result<Application, DbError> {
+        validate_update(&u)?;
+        let conn = self.conn()?;
+        conn.execute(
+            "UPDATE applications SET company = ?, position = ?, url = ?, salary = ?, location = ?, notes = ?,
+             job_description = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+            params![
+                u.company.trim(), u.position.trim(), clean(u.url), clean(u.salary), clean(u.location),
+                clean(u.notes), clean(u.job_description), id
+            ],
+        )?;
+        drop(conn);
+        self.get(id)
+    }
+
+    fn history(&self, id: i64) -> Result<Vec<StatusChange>, DbError> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare("SELECT status, changed_at FROM status_history WHERE application_id = ? ORDER BY id")?;
+        let rows = stmt.query_map(params![id], |r| Ok(StatusChange { status: r.get(0)?, changed_at: to_iso(&r.get::<_, String>(1)?) }))?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }
 
     fn history_len(&self, id: i64) -> Result<i64, DbError> {
@@ -210,6 +243,30 @@ impl Repository for SqliteRepo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrades_a_database_created_before_created_at_existed() {
+        let path = std::env::temp_dir().join(format!("job-tracker-old-{}.sqlite", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(include_str!("../../migrations/sqlite/001_init.sql")).unwrap();
+            conn.execute_batch(include_str!("../../migrations/sqlite/002_resume_versions.sql")).unwrap();
+            conn.execute(
+                "INSERT INTO applications (company, position, updated_at) VALUES ('Old Co', 'Dev', '2026-01-02 03:04:05')",
+                [],
+            )
+            .unwrap();
+        }
+        // Opening twice also proves the upgrade runs only once.
+        for _ in 0..2 {
+            let repo = SqliteRepo::open(&path).unwrap();
+            let a = &repo.list().unwrap()[0];
+            assert_eq!(a.created_at, "2026-01-02T03:04:05Z");
+            assert_eq!(a.updated_at, "2026-01-02T03:04:05Z");
+        }
+        std::fs::remove_file(&path).ok();
+    }
 
     #[test]
     fn sqlite_conforms() {

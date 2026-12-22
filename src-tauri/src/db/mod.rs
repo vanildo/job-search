@@ -27,6 +27,8 @@ pub enum DbError {
     Backend(String),
     #[error("invalid status: {0}")]
     InvalidStatus(String),
+    #[error("{0}")]
+    Invalid(String),
     #[error("unknown database backend '{0}' (expected: {1})")]
     UnknownBackend(String, &'static str),
     #[error("lock poisoned")]
@@ -51,6 +53,29 @@ pub struct Application {
     pub location: Option<String>,
     pub notes: Option<String>,
     pub job_description: Option<String>,
+    /// UTC, ISO 8601 (`2026-12-22T16:56:01Z`). Set the first time the status becomes Applied.
+    pub applied_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Editable fields of an application. Blank optional fields are stored as empty (NULL).
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateApplication {
+    pub company: String,
+    pub position: String,
+    pub url: Option<String>,
+    pub salary: Option<String>,
+    pub location: Option<String>,
+    pub notes: Option<String>,
+    pub job_description: Option<String>,
+}
+
+/// One entry in an application's status timeline.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct StatusChange {
+    pub status: String,
+    pub changed_at: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -93,6 +118,10 @@ pub trait Repository: Send + Sync {
     /// Validates `status` against `STATUSES`, records history, and sets `applied_at` on the first `Applied`.
     fn set_status(&self, id: i64, status: &str) -> Result<Application, DbError>;
     fn delete(&self, id: i64) -> Result<(), DbError>;
+    /// Replace the editable fields and bump `updated_at`. Company and position must not be blank.
+    fn update(&self, id: i64, u: UpdateApplication) -> Result<Application, DbError>;
+    /// Status timeline, oldest first.
+    fn history(&self, id: i64) -> Result<Vec<StatusChange>, DbError>;
     #[allow(dead_code)] // used by tests; will back the dashboard
     fn history_len(&self, id: i64) -> Result<i64, DbError>;
 
@@ -112,6 +141,31 @@ pub trait Repository: Send + Sync {
 
 /// Shared handle stored in Tauri state.
 pub type Store = Arc<dyn Repository>;
+
+/// Database timestamps are UTC without a zone (`2026-12-22 16:56:01`, DuckDB adds fractions).
+/// The API always returns ISO 8601 with a `Z`, which JavaScript parses unambiguously.
+pub(crate) fn to_iso(raw: &str) -> String {
+    let raw = raw.trim();
+    let raw = raw.split('.').next().unwrap_or(raw);
+    let mut s = raw.replacen(' ', "T", 1);
+    if !s.is_empty() && !s.ends_with('Z') && !s.contains('+') {
+        s.push('Z');
+    }
+    s
+}
+
+/// Trim an optional text field; blank becomes `None`.
+pub(crate) fn clean(v: Option<String>) -> Option<String> {
+    v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Shared validation for `Repository::update`.
+pub(crate) fn validate_update(u: &UpdateApplication) -> Result<(), DbError> {
+    if u.company.trim().is_empty() || u.position.trim().is_empty() {
+        return Err(DbError::Invalid("company and position are required".into()));
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_status(status: &str) -> Result<(), DbError> {
     if STATUSES.contains(&status) {
@@ -215,6 +269,37 @@ pub(crate) mod conformance {
         assert_eq!(db.history_len(a.id).unwrap(), 2);
         assert!(matches!(db.set_status(a.id, "Bogus"), Err(DbError::InvalidStatus(_))));
 
+        // Timestamps are ISO 8601 UTC, and Applied is stamped once.
+        for ts in [&a.created_at, &a.updated_at, a.applied_at.as_ref().unwrap()] {
+            assert!(ts.len() == 20 && ts.ends_with('Z') && ts.as_bytes()[10] == b'T', "bad timestamp {ts}");
+        }
+        let again = db.set_status(a.id, "Interview").unwrap();
+        assert_eq!(again.applied_at, a.applied_at, "applied_at is set only the first time");
+        let timeline: Vec<String> = db.history(a.id).unwrap().into_iter().map(|c| c.status).collect();
+        assert_eq!(timeline, vec!["Saved", "Applied", "Interview"]);
+        let a = again;
+
+        let edited = db
+            .update(a.id, UpdateApplication {
+                company: "  Acme Inc ".into(),
+                position: "Staff Engineer".into(),
+                url: Some(" https://example.com/new ".into()),
+                salary: Some("".into()),
+                location: Some("Lisbon".into()),
+                notes: None,
+                job_description: Some("Do things".into()),
+            })
+            .unwrap();
+        assert_eq!((edited.company.as_str(), edited.position.as_str()), ("Acme Inc", "Staff Engineer"));
+        assert_eq!(edited.url.as_deref(), Some("https://example.com/new"));
+        assert_eq!((edited.salary, edited.notes), (None, None));
+        assert_eq!(edited.status, "Interview", "editing details never changes status");
+        assert_eq!(edited.created_at, a.created_at);
+        assert!(matches!(
+            db.update(a.id, UpdateApplication { company: " ".into(), position: "x".into(), url: None, salary: None, location: None, notes: None, job_description: None }),
+            Err(DbError::Invalid(_))
+        ));
+
         db.delete(a.id).unwrap();
         assert!(db.list().unwrap().is_empty());
         assert_eq!(db.history_len(a.id).unwrap(), 0);
@@ -249,6 +334,14 @@ pub(crate) mod conformance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_become_iso_utc() {
+        assert_eq!(to_iso("2026-12-22 16:56:01"), "2026-12-22T16:56:01Z");
+        assert_eq!(to_iso("2026-12-22 16:56:01.123456"), "2026-12-22T16:56:01Z");
+        assert_eq!(to_iso("2026-12-22T16:56:01Z"), "2026-12-22T16:56:01Z");
+        assert_eq!(to_iso(""), "");
+    }
 
     #[test]
     fn defaults_to_sqlite() {
