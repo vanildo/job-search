@@ -240,14 +240,14 @@
   <div class="board">
     {#each STATUSES as status}
       <section role="list"
-        ondragover={(e) => e.preventDefault()}
-        ondrop={() => { if (dragId !== null) move(dragId, status); dragId = null; }}
+        ondragover={(e) => { e.preventDefault(); if (e.dataTransfer) e.dataTransfer.dropEffect = "move"; }}
+        ondrop={(e) => { e.preventDefault(); if (dragId !== null) move(dragId, status); dragId = null; }}
       >
         <h2>{status} <span>{apps.filter((a) => a.status === status).length}</span></h2>
         {#each apps.filter((a) => a.status === status) as a (a.id)}
           <!-- The title button gives keyboard users the same action as clicking the card. -->
           <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
-          <div class="card" draggable="true" ondragstart={() => (dragId = a.id)} onclick={() => (selectedId = a.id)}>
+          <div class="card" draggable="true" ondragstart={(e) => { dragId = a.id; if (e.dataTransfer) { e.dataTransfer.effectAllowed = "move"; e.dataTransfer.setData("text/plain", String(a.id)); } }} onclick={() => (selectedId = a.id)}>
             <button class="title" onclick={(e) => { e.stopPropagation(); selectedId = a.id; }}>{a.position}</button>
             <div>{a.company}</div>
             <div class="stamp" title="Added {formatDateTime(a.created_at)} · Updated {formatDateTime(a.updated_at)}">
