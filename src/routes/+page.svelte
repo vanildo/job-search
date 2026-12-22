@@ -1,0 +1,118 @@
+<script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
+  import { openUrl } from "@tauri-apps/plugin-opener";
+  import { onMount } from "svelte";
+
+  const STATUSES = ["Saved", "Applied", "Screening", "Interview", "Offer", "Rejected", "Withdrawn", "Ghosted"];
+
+  type App = {
+    id: number; company: string; position: string; url: string | null;
+    source: string; status: string; notes: string | null;
+  };
+
+  let apps = $state<App[]>([]);
+  let error = $state("");
+  let form = $state({ company: "", position: "", url: "", location: "", salary: "", job_description: "" });
+  let importing = $state(false);
+  let dragId: number | null = null;
+
+  async function load() {
+    try { apps = await invoke<App[]>("list_applications"); }
+    catch (e) { error = String(e); }
+  }
+
+  async function importUrl() {
+    if (!form.url.trim()) return;
+    importing = true; error = "";
+    try {
+      const j = await invoke<{ company: string; position: string; location: string | null; salary: string | null; job_description: string | null }>(
+        "import_job", { url: form.url.trim() });
+      form.company = j.company || form.company;
+      form.position = j.position || form.position;
+      form.location = j.location ?? "";
+      form.salary = j.salary ?? "";
+      form.job_description = j.job_description ?? "";
+    } catch (e) { error = String(e); }
+    importing = false;
+  }
+
+  async function add(e: Event) {
+    e.preventDefault();
+    if (!form.company.trim() || !form.position.trim()) return;
+    try {
+      await invoke("add_application", {
+        app: { company: form.company.trim(), position: form.position.trim(), url: form.url.trim() || null,
+                source: form.job_description ? "import" : "manual",
+                location: form.location || null, salary: form.salary || null,
+                job_description: form.job_description || null },
+      });
+      form = { company: "", position: "", url: "", location: "", salary: "", job_description: "" };
+      await load();
+    } catch (e) { error = String(e); }
+  }
+
+  async function move(id: number, status: string) {
+    try { await invoke("set_status", { id, status }); await load(); }
+    catch (e) { error = String(e); }
+  }
+
+  async function remove(id: number) {
+    try { await invoke("delete_application", { id }); await load(); }
+    catch (e) { error = String(e); }
+  }
+
+  onMount(load);
+</script>
+
+<main>
+  <h1>Job Tracker</h1>
+
+  <form onsubmit={add}>
+    <input placeholder="Company" bind:value={form.company} />
+    <input placeholder="Position" bind:value={form.position} />
+    <input placeholder="Link to opportunity" bind:value={form.url} />
+    <button type="button" onclick={importUrl} disabled={importing || !form.url.trim()}>
+      {importing ? "Importing…" : "Import from link"}
+    </button>
+    <button type="submit">Add</button>
+  </form>
+
+  {#if error}<p class="error">{error}</p>{/if}
+
+  <div class="board">
+    {#each STATUSES as status}
+      <section role="list"
+        ondragover={(e) => e.preventDefault()}
+        ondrop={() => { if (dragId !== null) move(dragId, status); dragId = null; }}
+      >
+        <h2>{status} <span>{apps.filter((a) => a.status === status).length}</span></h2>
+        {#each apps.filter((a) => a.status === status) as a (a.id)}
+          <article draggable="true" ondragstart={() => (dragId = a.id)}>
+            <strong>{a.position}</strong>
+            <div>{a.company}</div>
+            <footer>
+              {#if a.url}<button class="link" onclick={() => openUrl(a.url!)}>Open</button>{/if}
+              <button class="link" onclick={() => remove(a.id)}>Delete</button>
+            </footer>
+          </article>
+        {/each}
+      </section>
+    {/each}
+  </div>
+</main>
+
+<style>
+  :global(body) { margin: 0; font-family: system-ui, sans-serif; background: #f4f5f7; color: #1c1e21; }
+  main { padding: 1rem; }
+  h1 { margin: 0 0 1rem; }
+  form { display: flex; gap: .5rem; margin-bottom: 1rem; }
+  input { flex: 1; padding: .5rem; border: 1px solid #c8ccd0; border-radius: 6px; }
+  button { padding: .5rem 1rem; border: 0; border-radius: 6px; background: #2563eb; color: #fff; cursor: pointer; }
+  .board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(200px, 1fr); gap: .75rem; overflow-x: auto; }
+  section { background: #e6e8eb; border-radius: 8px; padding: .5rem; min-height: 60vh; }
+  h2 { font-size: .9rem; margin: .25rem; display: flex; justify-content: space-between; }
+  article { background: #fff; border-radius: 6px; padding: .6rem; margin-bottom: .5rem; cursor: grab; box-shadow: 0 1px 2px #0002; }
+  footer { margin-top: .4rem; display: flex; gap: .5rem; }
+  .link { background: none; color: #2563eb; padding: 0; }
+  .error { color: #b91c1c; }
+</style>
