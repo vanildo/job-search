@@ -1,7 +1,7 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
-  import { ai, loadAi, loadKeyStatus, providerName, PROVIDERS, type ProviderConfig } from "$lib/ai.svelte";
+  import { ai, loadAi, loadKeyStatus, providerName, PROVIDERS, type ProviderConfig } from "#lib/ai.svelte.ts";
 
   // What the form shows. `ai.provider` is what is saved and in use.
   let draft = $state<ProviderConfig>({ ...ai.provider });

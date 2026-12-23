@@ -1,11 +1,15 @@
 <script lang="ts">
   import AiSettings from "./AiSettings.svelte";
   import AppearanceSettings from "./AppearanceSettings.svelte";
-  import { openSettings, settings, type Section } from "./ui.svelte";
+  import DataSettings from "./DataSettings.svelte";
+  import LinkedInSettings from "./LinkedInSettings.svelte";
+  import { openSettings, settings, type Section } from "./ui.svelte.ts";
 
   const SECTIONS: { id: Section; label: string }[] = [
     { id: "appearance", label: "Appearance" },
     { id: "ai", label: "AI" },
+    { id: "linkedin", label: "LinkedIn" },
+    { id: "data", label: "Data" },
   ];
 
   let dialog: HTMLDialogElement;
@@ -36,7 +40,10 @@
         {/each}
       </nav>
       <div class="content">
-        {#if settings.section === "ai"}<AiSettings />{:else}<AppearanceSettings />{/if}
+        {#if settings.section === "ai"}<AiSettings />
+        {:else if settings.section === "linkedin"}<LinkedInSettings />
+        {:else if settings.section === "data"}<DataSettings />
+        {:else}<AppearanceSettings />{/if}
       </div>
     </div>
   {/if}
@@ -44,7 +51,7 @@
 
 <style>
   .menu, .close { display: inline-flex; padding: .35rem .5rem; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--fg); cursor: pointer; }
-  dialog { width: min(640px, 92vw); height: min(520px, 85vh); padding: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--fg); }
+  dialog { width: min(760px, 92vw); height: min(600px, 85vh); padding: 0; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); color: var(--fg); }
   dialog[open] { display: flex; flex-direction: column; }
   dialog::backdrop { background: rgb(0 0 0 / .45); }
   .bar { display: flex; justify-content: space-between; align-items: center; padding: .6rem 1rem; border-bottom: 1px solid var(--border); }

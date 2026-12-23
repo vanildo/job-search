@@ -1,8 +1,10 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
-  import { ai, loadAi, providerName } from "$lib/ai.svelte";
-  import { openSettings } from "$lib/settings/ui.svelte";
+  import { ai, loadAi, providerName } from "#lib/ai.svelte.ts";
+  import { openSettings } from "#lib/settings/ui.svelte.ts";
+  import { save as pickSavePath } from "@tauri-apps/plugin-dialog";
+  import { formatDateTime } from "#lib/time.ts";
 
   type App = { id: number; company: string; position: string };
   type Resume = { id: number; name: string; is_base: boolean };
@@ -84,6 +86,16 @@
     } catch (e) { error = String(e); }
   }
 
+  async function chooseExportPath() {
+    try {
+      const picked = await pickSavePath({
+        defaultPath: `resume.${exportFormat}`,
+        filters: [{ name: exportFormat.toUpperCase(), extensions: [exportFormat] }],
+      });
+      if (picked) exportPath = picked;
+    } catch (e) { error = String(e); }
+  }
+
   onMount(() => { loadAi().catch((e) => (error = String(e))); });
 </script>
 
@@ -153,7 +165,8 @@
   {#if appId !== null && versions.length}
     <h3>Saved versions</h3>
     <div class="row">
-      <input placeholder="Export path, e.g. /home/me/resume-acme" bind:value={exportPath} />
+      <input placeholder="Export path, e.g. ~/resume-acme" bind:value={exportPath} />
+      <button type="button" onclick={chooseExportPath}>Browse…</button>
       <select bind:value={exportFormat}>
         <option value="docx">DOCX</option>
         <option value="pdf">PDF</option>
@@ -163,7 +176,7 @@
     <ul>
       {#each versions as v (v.id)}
         <li>
-          #{v.id} · ATS {v.ats_score} · {v.created_at}
+          #{v.id} · ATS {v.ats_score} · <span title={v.created_at}>{formatDateTime(v.created_at)}</span>
           <button class="link" onclick={() => exportVersion(v.id)} disabled={!exportPath.trim()}>Export</button>
         </li>
       {/each}

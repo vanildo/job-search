@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { apply, MODES, readMode, type ThemeMode } from "$lib/theme";
+  import { apply, MODES, readMode, type ThemeMode } from "#lib/theme.ts";
 
   const LABEL: Record<ThemeMode, string> = { system: "Auto (follow the system)", light: "Light", dark: "Dark" };
 
