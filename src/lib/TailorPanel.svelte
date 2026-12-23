@@ -1,6 +1,8 @@
 <script lang="ts">
   import { invoke } from "@tauri-apps/api/core";
   import { onMount } from "svelte";
+  import { ai, loadAi, providerName } from "$lib/ai.svelte";
+  import { openSettings } from "$lib/settings/ui.svelte";
 
   type App = { id: number; company: string; position: string };
   type Resume = { id: number; name: string; is_base: boolean };
@@ -9,8 +11,6 @@
   type SuggestionSet = { baseline: Score; changes: Change[]; unsupported_keywords: string[] };
   type Preview = { text: string; score: Score; skipped: number[] };
   type Version = { id: number; application_id: number; ats_score: number; created_at: string };
-  type KeyStatus = "keyring" | "environment" | "none";
-
   let { apps, resumes }: { apps: App[]; resumes: Resume[] } = $props();
 
   let resumeId = $state<number | null>(null);
@@ -23,8 +23,6 @@
   let error = $state("");
   let notice = $state("");
 
-  let keyStatus = $state<KeyStatus>("none");
-  let keyInput = $state("");
   let exportPath = $state("");
   let exportFormat = $state("docx");
 
@@ -39,24 +37,10 @@
     loadVersions();
   });
 
-  async function loadKeyStatus() {
-    keyStatus = await invoke<KeyStatus>("api_key_status");
-  }
-
   async function loadVersions() {
     if (appId === null) { versions = []; return; }
     try { versions = await invoke<Version[]>("list_versions", { applicationId: appId }); }
     catch (e) { error = String(e); }
-  }
-
-  async function saveKey() {
-    error = "";
-    try { await invoke("save_api_key", { key: keyInput }); keyInput = ""; await loadKeyStatus(); }
-    catch (e) { error = String(e); }
-  }
-
-  async function clearKey() {
-    try { await invoke("clear_api_key"); await loadKeyStatus(); } catch (e) { error = String(e); }
   }
 
   async function suggest() {
@@ -100,24 +84,16 @@
     } catch (e) { error = String(e); }
   }
 
-  onMount(loadKeyStatus);
+  onMount(() => { loadAi().catch((e) => (error = String(e))); });
 </script>
 
 <section class="panel">
-  <h2>Tailor a resume with Claude</h2>
+  <h2>Tailor a resume with AI</h2>
 
-  <details>
-    <summary>
-      Claude access:
-      {keyStatus === "keyring" ? "key saved in the system keyring" : keyStatus === "environment" ? "using environment credentials" : "not configured"}
-    </summary>
-    <form onsubmit={(e) => { e.preventDefault(); saveKey(); }}>
-      <input type="password" placeholder="Anthropic API key (stored in the system keyring)" bind:value={keyInput} autocomplete="off" />
-      <button type="submit" disabled={!keyInput.trim()}>Save key</button>
-      {#if keyStatus === "keyring"}<button type="button" onclick={clearKey}>Remove key</button>{/if}
-    </form>
-    <p class="muted">Resume and job text are sent to Claude only when you click "Suggest changes".</p>
-  </details>
+  <p class="muted">
+    Using {providerName()}{ai.provider.kind === "anthropic" ? "" : ` · ${ai.provider.model}`}{ai.provider.kind === "anthropic" && ai.keyStatus === "none" ? " (no credentials yet)" : ""}.
+    <button class="link" onclick={() => openSettings("ai")}>AI settings</button>
+  </p>
 
   {#if resumes.length === 0}
     <p class="muted">Import a resume first.</p>
@@ -130,7 +106,7 @@
         <option value={null}>Select application…</option>
         {#each apps as a}<option value={a.id}>{a.company} – {a.position}</option>{/each}
       </select>
-      <button onclick={suggest} disabled={busy || appId === null}>{busy ? "Asking Claude…" : "Suggest changes"}</button>
+      <button onclick={suggest} disabled={busy || appId === null}>{busy ? `Asking ${providerName()}…` : "Suggest changes"}</button>
     </div>
   {/if}
 
@@ -145,7 +121,7 @@
     </p>
 
     {#if set.changes.length === 0}
-      <p class="muted">Claude found nothing worth changing for this job.</p>
+      <p class="muted">No changes worth making for this job.</p>
     {/if}
 
     {#each set.changes as c (c.id)}
@@ -199,9 +175,9 @@
   .panel { margin-top: 1.5rem; padding: .75rem; border-radius: 8px; background: var(--surface); }
   h2 { font-size: .9rem; margin: .25rem; }
   h3 { font-size: .85rem; margin: 1rem 0 .25rem; }
-  .row, form { display: flex; gap: .5rem; margin: .5rem 0; }
+  .row { display: flex; gap: .5rem; margin: .5rem 0; }
   input, select { padding: .5rem; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--fg); }
-  input[type="password"], input:not([type]) { flex: 1; }
+  input:not([type]) { flex: 1; }
   button { padding: .5rem 1rem; border: 0; border-radius: 6px; background: var(--accent); color: var(--accent-fg); cursor: pointer; }
   button:disabled { opacity: .5; cursor: default; }
   .link { background: none; color: var(--accent); padding: 0 .25rem; }

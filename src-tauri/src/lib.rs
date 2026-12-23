@@ -3,8 +3,17 @@ mod db;
 mod resume;
 mod sources;
 
+use ai::provider::{self, Provider, ProviderConfig};
 use db::{Application, DbError, NewApplication, Resume, ResumeVersion, Store};
+use std::path::PathBuf;
 use tauri::{Manager, State};
+
+/// Where the AI provider choice is saved.
+struct AiSettings(PathBuf);
+
+fn current_provider(settings: &AiSettings) -> Result<Box<dyn Provider>, ai::AiError> {
+    provider::create(&ProviderConfig::load(&settings.0)?)
+}
 
 #[tauri::command]
 fn list_applications(db: State<Store>) -> Result<Vec<Application>, DbError> {
@@ -82,9 +91,14 @@ fn load_pair(db: &Store, resume_id: i64, application_id: i64) -> Result<(Resume,
 }
 
 #[tauri::command]
-async fn suggest_changes(db: State<'_, Store>, resume_id: i64, application_id: i64) -> Result<ai::SuggestionSet, String> {
+async fn suggest_changes(
+    db: State<'_, Store>,
+    settings: State<'_, AiSettings>,
+    resume_id: i64, application_id: i64,
+) -> Result<ai::SuggestionSet, String> {
     let (resume, jd) = load_pair(&db, resume_id, application_id)?;
-    let source = ai::ClaudeSource::from_settings().map_err(|e| e.to_string())?;
+    let provider = current_provider(&settings).map_err(|e| e.to_string())?;
+    let source = ai::MessagesSource::from_provider(&*provider).map_err(|e| e.to_string())?;
     ai::tailor(&source, &resume.content_md, &jd).await.map_err(|e| e.to_string())
 }
 
@@ -144,21 +158,32 @@ fn export_version(db: State<Store>, version_id: i64, path: String, format: Strin
 }
 
 #[tauri::command]
-fn save_api_key(key: String) -> Result<(), ai::AiError> {
+fn get_ai_provider(settings: State<AiSettings>) -> Result<ProviderConfig, ai::AiError> {
+    ProviderConfig::load(&settings.0)
+}
+
+#[tauri::command]
+fn save_ai_provider(settings: State<AiSettings>, config: ProviderConfig) -> Result<(), ai::AiError> {
+    config.save(&settings.0)
+}
+
+#[tauri::command]
+fn save_api_key(settings: State<AiSettings>, key: String) -> Result<(), ai::AiError> {
     if key.trim().is_empty() {
         return Err(ai::AiError::Keyring("the key is empty".into()));
     }
-    ai::save_key(&key)
+    ai::keys::save(&current_provider(&settings)?.key_account(), &key)
 }
 
 #[tauri::command]
-fn clear_api_key() -> Result<(), ai::AiError> {
-    ai::clear_key()
+fn clear_api_key(settings: State<AiSettings>) -> Result<(), ai::AiError> {
+    ai::keys::clear(&current_provider(&settings)?.key_account())
 }
 
 #[tauri::command]
-fn api_key_status() -> ai::KeySource {
-    ai::key_source()
+async fn api_key_status(settings: State<'_, AiSettings>) -> Result<ai::KeySource, ai::AiError> {
+    let provider = current_provider(&settings)?;
+    Ok(ai::key_source(&*provider).await)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -170,6 +195,7 @@ pub fn run() {
             std::fs::create_dir_all(&dir)?;
             let store: Store = db::open_from_env(&dir)?;
             app.manage(store);
+            app.manage(AiSettings(dir.join("ai_provider.json")));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -189,6 +215,8 @@ pub fn run() {
             save_version,
             list_versions,
             export_version,
+            get_ai_provider,
+            save_ai_provider,
             save_api_key,
             clear_api_key,
             api_key_status

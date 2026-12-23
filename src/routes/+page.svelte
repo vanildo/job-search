@@ -2,7 +2,7 @@
   import { invoke } from "@tauri-apps/api/core";
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { onMount } from "svelte";
-  import ThemeToggle from "$lib/ThemeToggle.svelte";
+  import SettingsMenu from "$lib/settings/SettingsMenu.svelte";
   import TailorPanel from "$lib/TailorPanel.svelte";
 
   const STATUSES = ["Saved", "Applied", "Screening", "Interview", "Offer", "Rejected", "Withdrawn", "Ghosted"];
@@ -109,7 +109,7 @@
 <main>
   <header>
     <h1>Job Tracker</h1>
-    <ThemeToggle />
+    <SettingsMenu />
   </header>
 
   <form onsubmit={add}>

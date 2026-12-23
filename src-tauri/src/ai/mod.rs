@@ -1,21 +1,25 @@
-//! Claude-backed resume tailoring. The model only *proposes* edits; nothing changes until the user accepts.
+//! LLM-backed resume tailoring. The model only *proposes* edits; nothing changes until the user accepts.
+pub mod keys;
+pub mod provider;
+
 use crate::resume::ats::{self, Score};
 use crate::resume::changes::{self, Change, Suggestions};
-use anthropic::types::messages::{MessageCreateParams, MessageParam, Model};
-use anthropic::Client;
+use anthropic::types::messages::{MessageCreateParams, MessageParam, Model, StopReason};
+use anthropic::error::RequestError;
+use anthropic::{CallError, Client};
+use provider::Provider;
 use serde::Serialize;
-
-const KEYRING_SERVICE: &str = "job-tracker";
-const KEYRING_USER: &str = "anthropic-api-key";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AiError {
     #[error("no Anthropic credentials found: save an API key in Settings, set ANTHROPIC_API_KEY, or run `ant auth login`")]
     NoCredentials,
-    #[error("Claude request failed: {0}")]
+    #[error("AI request failed: {0}")]
     Api(String),
-    #[error("Claude did not return usable suggestions: {0}")]
+    #[error("the model did not return usable suggestions: {0}")]
     Output(String),
+    #[error("AI provider settings: {0}")]
+    Config(String),
     #[error("keyring error: {0}")]
     Keyring(String),
 }
@@ -45,23 +49,20 @@ pub trait ChangeSource {
     async fn suggest(&self, resume: &str, job_description: &str, missing: &[String]) -> Result<Suggestions, AiError>;
 }
 
-pub struct ClaudeSource {
+/// Asks any provider that speaks the Anthropic Messages API.
+pub struct MessagesSource {
     client: Client,
+    model: Model,
+    structured_output: bool,
 }
 
-impl ClaudeSource {
-    pub fn new(client: Client) -> Self {
-        Self { client }
+impl MessagesSource {
+    pub fn new(client: Client, model: Model, structured_output: bool) -> Self {
+        Self { client, model, structured_output }
     }
 
-    /// Key saved in the OS keyring wins; otherwise the SDK's environment lookup
-    /// (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or an `ant auth login` profile).
-    pub fn from_settings() -> Result<Self, AiError> {
-        let client = match stored_key()? {
-            Some(key) => Client::new(key).map_err(|e| AiError::Api(e.to_string()))?,
-            None => Client::from_env().map_err(|_| AiError::NoCredentials)?,
-        };
-        Ok(Self::new(client))
+    pub fn from_provider(provider: &dyn Provider) -> Result<Self, AiError> {
+        Ok(Self::new(provider.client()?, provider.model(), provider.structured_output()))
     }
 }
 
@@ -74,21 +75,52 @@ Propose edits.",
     )
 }
 
-impl ChangeSource for ClaudeSource {
+impl ChangeSource for MessagesSource {
     async fn suggest(&self, resume: &str, jd: &str, missing: &[String]) -> Result<Suggestions, AiError> {
-        let params = MessageCreateParams::new(
-            Model::ClaudeOpus5_6,
-            [MessageParam::user(user_prompt(resume, jd, missing))],
-            16000,
-        )
-        .system(SYSTEM);
+        let messages = [MessageParam::user(user_prompt(resume, jd, missing))];
+        let params = MessageCreateParams::new(self.model.clone(), messages, 16000);
+        if self.structured_output {
+            let reply = self
+                .client
+                .messages()
+                .parse::<Suggestions>(params.system(SYSTEM))
+                .await
+                .map_err(request_error)?;
+            return reply.parsed_output.map_err(|e| AiError::Output(e.to_string()));
+        }
         let reply = self
             .client
             .messages()
-            .parse::<Suggestions>(params)
+            .create(params.system(system_with_schema()?))
             .await
-            .map_err(|e| AiError::Api(e.to_string()))?;
-        reply.parsed_output.map_err(|e| AiError::Output(e.to_string()))
+            .map_err(request_error)?;
+        if reply.stop_reason == Some(StopReason::MaxTokens) {
+            return Err(AiError::Output("the reply was cut off before it finished".into()));
+        }
+        parse_reply(&reply.text())
+    }
+}
+
+/// For servers that ignore `output_config.format`: ask for the JSON in words.
+fn system_with_schema() -> Result<String, AiError> {
+    let schema = serde_json::to_string(&schemars::schema_for!(Suggestions)).map_err(|e| AiError::Output(e.to_string()))?;
+    Ok(format!("{SYSTEM}\n\nReply with only a JSON object matching this JSON Schema, with no other text:\n{schema}"))
+}
+
+/// Find the suggestions in free text, which may wrap them in reasoning, prose or a code fence.
+fn parse_reply(text: &str) -> Result<Suggestions, AiError> {
+    let answer = text.rsplit("</think>").next().unwrap_or(text);
+    answer
+        .match_indices('{')
+        .find_map(|(i, _)| serde_json::Deserializer::from_str(&answer[i..]).into_iter::<Suggestions>().next()?.ok())
+        .ok_or_else(|| AiError::Output("the reply held no JSON in the expected shape".into()))
+}
+
+/// `Client::from_env` succeeds without any credential, so a missing one only shows up on the request.
+fn request_error(e: CallError) -> AiError {
+    match e {
+        CallError::Request(RequestError::MissingCredentials { .. }) => AiError::NoCredentials,
+        e => AiError::Api(e.to_string()),
     }
 }
 
@@ -110,32 +142,6 @@ pub async fn tailor<S: ChangeSource>(source: &S, resume: &str, jd: &str) -> Resu
     })
 }
 
-// ---- API key storage ----
-
-fn entry() -> Result<keyring::Entry, AiError> {
-    keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).map_err(|e| AiError::Keyring(e.to_string()))
-}
-
-fn stored_key() -> Result<Option<String>, AiError> {
-    match entry()?.get_password() {
-        Ok(k) if !k.trim().is_empty() => Ok(Some(k)),
-        // No entry, or no usable keyring on this machine: fall back to the environment.
-        Ok(_) | Err(keyring::Error::NoEntry) | Err(keyring::Error::NoStorageAccess(_)) | Err(keyring::Error::PlatformFailure(_)) => Ok(None),
-        Err(e) => Err(AiError::Keyring(e.to_string())),
-    }
-}
-
-pub fn save_key(key: &str) -> Result<(), AiError> {
-    entry()?.set_password(key.trim()).map_err(|e| AiError::Keyring(e.to_string()))
-}
-
-pub fn clear_key() -> Result<(), AiError> {
-    match entry()?.delete_credential() {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(e) => Err(AiError::Keyring(e.to_string())),
-    }
-}
-
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum KeySource {
@@ -144,13 +150,16 @@ pub enum KeySource {
     None,
 }
 
-pub fn key_source() -> KeySource {
-    if matches!(stored_key(), Ok(Some(_))) {
-        KeySource::Keyring
-    } else if Client::from_env().is_ok() {
-        KeySource::Environment
-    } else {
-        KeySource::None
+pub async fn key_source(provider: &dyn Provider) -> KeySource {
+    if matches!(keys::load(&provider.key_account()), Ok(Some(_))) {
+        return KeySource::Keyring;
+    }
+    if !provider.uses_environment() {
+        return KeySource::None;
+    }
+    match Client::from_env() {
+        Ok(client) if client.authorization().await.is_ok() => KeySource::Environment,
+        _ => KeySource::None,
     }
 }
 
@@ -163,6 +172,14 @@ mod tests {
 
     const RESUME: &str = "## Experience\nBuilt backend services in Python.\n## Skills\nPython, SQL, Rust\n";
     const JD: &str = "Rust engineer. Rust and Kubernetes services.";
+
+    fn claude(client: Client) -> MessagesSource {
+        MessagesSource::new(client, Model::ClaudeOpus5_6, true)
+    }
+
+    fn local(client: Client) -> MessagesSource {
+        MessagesSource::new(client, Model::from("qwen3"), false)
+    }
 
     struct Fake(Suggestions);
     impl ChangeSource for Fake {
@@ -192,7 +209,7 @@ mod tests {
         let api = MockHttpClient::new();
         let json = r#"{"changes":[{"original":"Built backend services in Python.","replacement":"Developed backend services in Python.","reason":"stronger verb"}],"unsupported_keywords":["kubernetes"]}"#;
         api.push_message(Message::mock(json));
-        let source = ClaudeSource::new(api.client());
+        let source = claude(api.client());
         let s = source.suggest(RESUME, JD, &["kubernetes".to_string()]).await.unwrap();
         assert_eq!(s.changes.len(), 1);
         assert_eq!(s.unsupported_keywords, vec!["kubernetes"]);
@@ -202,8 +219,51 @@ mod tests {
     async fn claude_source_reports_unusable_output() {
         let api = MockHttpClient::new();
         api.push_message(Message::mock("sorry, I can't help with that"));
-        let err = ClaudeSource::new(api.client()).suggest(RESUME, JD, &[]).await.unwrap_err();
+        let err = claude(api.client()).suggest(RESUME, JD, &[]).await.unwrap_err();
         assert!(matches!(err, AiError::Output(_)), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_without_credential_is_reported_as_such() {
+        let client = Client::builder().http_client(MockHttpClient::new()).build().unwrap();
+        let err = claude(client).suggest(RESUME, JD, &[]).await.unwrap_err();
+        assert!(matches!(err, AiError::NoCredentials), "{err}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn compatible_source_sends_the_schema_in_the_prompt() {
+        let api = MockHttpClient::new();
+        api.push_message(Message::mock(
+            "<think>maybe {\"changes\":[]}</think>Here you go:\n```json\n{\"changes\":[],\"unsupported_keywords\":[\"kubernetes\"]}\n```",
+        ));
+        let s = local(api.client()).suggest(RESUME, JD, &[]).await.unwrap();
+        assert_eq!(s.unsupported_keywords, vec!["kubernetes"]);
+        let body = api.last_request().json();
+        assert_eq!(body["model"], "qwen3");
+        assert!(body.get("output_config").is_none(), "{body}");
+        assert!(body["system"].as_str().unwrap().contains("unsupported_keywords"));
+    }
+
+    #[test]
+    fn reply_without_the_expected_json_is_rejected() {
+        for text in ["no json here", "{\"changes\":[", "{\"other\":1}"] {
+            assert!(matches!(parse_reply(text), Err(AiError::Output(_))), "{text}");
+        }
+    }
+
+    /// `LIVE_LLM_MODEL=<id> cargo test live_compatible -- --ignored` against a running LM Studio
+    /// (or set `LIVE_LLM_URL` for another server).
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "needs a running local model server"]
+    async fn live_compatible_provider() {
+        let config = provider::ProviderConfig {
+            kind: provider::ProviderKind::LmStudio,
+            base_url: std::env::var("LIVE_LLM_URL").unwrap_or_default(),
+            model: std::env::var("LIVE_LLM_MODEL").expect("set LIVE_LLM_MODEL"),
+        };
+        let source = MessagesSource::from_provider(&*provider::create(&config).unwrap()).unwrap();
+        let set = tailor(&source, RESUME, JD).await.unwrap();
+        println!("{set:#?}");
     }
 
     #[test]
