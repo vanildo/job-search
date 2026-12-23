@@ -11,3 +11,6 @@ vite.config.ts.timestamp-*
 src-tauri/target
 *.duckdb*
 *.sqlite*
+
+# Claude Code worktrees
+.claude/worktrees/
