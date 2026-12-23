@@ -20,6 +20,11 @@ export function apply(mode: ThemeMode) {
   else localStorage.setItem(THEME_KEY, mode);
 }
 
-export function nextMode(mode: ThemeMode): ThemeMode {
-  return MODES[(MODES.indexOf(mode) + 1) % MODES.length];
+/** Keep following OS changes while in "system" mode. Returns the cleanup function. */
+export function followSystem(): () => void {
+  apply(readMode());
+  const mq = window.matchMedia("(prefers-color-scheme: dark)");
+  const onChange = () => { if (readMode() === "system") apply("system"); };
+  mq.addEventListener("change", onChange);
+  return () => mq.removeEventListener("change", onChange);
 }

@@ -3,18 +3,17 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { open as pickFile } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
-  import ThemeToggle from "#lib/ThemeToggle.svelte";
+  import SettingsMenu from "#lib/settings/SettingsMenu.svelte";
   import TailorPanel from "#lib/TailorPanel.svelte";
   import ApplicationModal from "#lib/ApplicationModal.svelte";
   import DashboardPanel from "#lib/DashboardPanel.svelte";
   import RemindersPanel from "#lib/RemindersPanel.svelte";
-  import SettingsPanel from "#lib/SettingsPanel.svelte";
   import { STATUSES, type App } from "#lib/types.ts";
   import { formatDate, formatDateTime, formatRelative } from "#lib/time.ts";
 
 
 
-  const TABS = ["Board", "Dashboard", "Resumes", "Settings"] as const;
+  const TABS = ["Board", "Dashboard", "Resumes"] as const;
   let tab = $state<(typeof TABS)[number]>("Board");
   // Bumped whenever data the dashboard or reminder list shows may have changed.
   let dataVersion = $state(0);
@@ -180,7 +179,7 @@
 <main>
   <header>
     <h1>Job Tracker</h1>
-    <ThemeToggle />
+    <SettingsMenu />
   </header>
 
   <div class="tabs" role="tablist" aria-label="Sections">
@@ -264,7 +263,7 @@
   </div>
   {:else if tab === "Dashboard"}
     <DashboardPanel version={dataVersion} />
-  {:else if tab === "Resumes"}
+  {:else}
   <section class="panel">
     <h2>Resumes &amp; ATS score</h2>
     <div class="row">
@@ -311,8 +310,6 @@
   </section>
 
   <TailorPanel {apps} {resumes} />
-  {:else}
-    <SettingsPanel />
   {/if}
 
   {#if selected}

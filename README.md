@@ -2,7 +2,7 @@
 
 A personal, local-first desktop app for tracking job applications. It records each application's status, position and link, tailors resumes to a job, and scores them for ATS (applicant tracking system) fit.
 
-**Stack:** Tauri 2 (Rust) · SvelteKit + Svelte 5 · SQLite (bundled; DuckDB optional) · Claude API (`claude-opus-5-6` via the official `anthropic` crate)
+**Stack:** Tauri 2 (Rust) · SvelteKit + Svelte 5 · SQLite (bundled; DuckDB optional) · Claude API (`claude-opus-5-6` via the official `anthropic` crate) or any Anthropic-compatible server such as Ollama or LM Studio
 
 ## Status
 
@@ -40,7 +40,7 @@ DuckDB is opt-in at build time: `cargo build --features duckdb-backend`. It comp
 ## Planned features
 
 **Tracking**
-- Light, dark and automatic (follow the OS) themes, switched from the header and remembered between runs.
+- A settings menu in the header, with sections on the left: Appearance (light, dark or follow the OS, remembered between runs) AI (provider, model and API key), LinkedIn (MCP server) and Data (CSV export and backup).
 - Kanban board with 8 statuses: Saved, Applied, Screening, Interview, Offer, Rejected, Withdrawn, Ghosted.
 - Status history for every change, shown as a timeline in the opportunity window.
 - Click a card to open a window with every detail: view, edit (company, position, link, location, salary, description, notes), change status, open the link, or delete. Cards show when they were last updated ("3 days ago", full date on hover) and when you applied.
@@ -52,7 +52,7 @@ DuckDB is opt-in at build time: `cargo build --features duckdb-backend`. It comp
 **Resume and ATS**
 - Import a resume from PDF, DOCX, Markdown or text. One resume is the base.
 - Local scoring against a job description: weighted keywords, matched and missing lists, and format checks (section headings, tables, email, length).
-- Claude rewriting with a user-supplied API key kept in the OS keyring.
+- AI rewriting with Claude or any Anthropic-compatible provider (Ollama, LM Studio, a gateway). API keys are kept in the OS keyring.
   - The prompt must not invent experience. It may only reorder, reword and surface skills the resume already shows.
   - Every change is shown as a diff and accepted one by one. The score is recomputed after each acceptance.
 - A saved resume version per application, with ATS-safe DOCX and PDF export.
@@ -361,12 +361,13 @@ Each phase ends with passing tests and a manual check in `npm run tauri dev`.
 
 ### Phase 3: Claude rewriting (built)
 - `ai` module: official `anthropic` crate, structured output (`parse::<Suggestions>`), model `claude-opus-5-6`. Credentials: a key saved in the OS keyring, else `ANTHROPIC_API_KEY` or an `ant auth login` profile.
+- Providers (`ai::provider`): a `Provider` trait and a `create` factory covering Anthropic, Ollama, LM Studio and any other Anthropic-compatible base URL. The choice is saved in `ai_provider.json` in the app data dir. Compatible servers get their own keyring entry per base URL and never receive Anthropic credentials. They ignore structured output, so the JSON schema is sent in the prompt and the reply is parsed leniently; small local models may return weak or unusable suggestions.
 - Prompt forbids invented experience. Claude returns small edits (`original`, `replacement`, `reason`) plus `unsupported_keywords`.
 - `resume::changes::vet` drops edits whose original text isn't in the resume exactly once, and warns when an edit adds a number or a job keyword the resume never mentions. Edits with warnings start unticked.
 - Diff view with per-edit accept and live rescoring (`preview_changes` applies the accepted edits and scores the result; nothing is saved).
 - `resume_versions` table (both backends). `save_version` stores the text with its ATS score.
 - Export (`resume::export`): DOCX and PDF built in-process as a single column of plain text, plus Markdown. Both round-trip through the app's own importers in tests.
-- Commands: `suggest_changes`, `preview_changes`, `save_version`, `list_versions`, `export_version`, `save_api_key`, `clear_api_key`, `api_key_status`.
+- Commands: `suggest_changes`, `preview_changes`, `save_version`, `list_versions`, `export_version`, `get_ai_provider`, `save_ai_provider`, `save_api_key`, `clear_api_key`, `api_key_status`.
 - **Still to do:** run against the live API, a file picker for export paths, cover letter and interview prep, refusal fallbacks (the SDK's fallback middleware only covers the beta endpoint, which the structured-output call doesn't use), and PDF output for non-Latin-1 characters (they print as `?`).
 
 ### Phase 4: LinkedIn (opt-in), dashboard, reminders (implemented)
@@ -385,4 +386,4 @@ Each phase ends with passing tests and a manual check in `npm run tauri dev`.
 
 - **SQLite is the default** because it builds in seconds. Both backends keep one connection behind a `Mutex` with short transactions, which is fine at this scale. DuckDB suits the planned dashboard queries and is kept as an option.
 - Check DuckDB reserved words before naming columns (`at` is reserved, so the history column is `changed_at`). Pin the `duckdb` crate with a tilde, because its version encodes the DuckDB engine version.
-- **Privacy:** data stays on disk. Resume text leaves the machine only when you run a Claude rewrite.
+- **Privacy:** data stays on disk. Resume text is sent only when you run an AI rewrite, to the provider you chose (with a local server it stays on your machine).
