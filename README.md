@@ -55,7 +55,7 @@ DuckDB is opt-in at build time: `cargo build --features duckdb-backend`. It comp
 - AI rewriting with Claude or any Anthropic-compatible provider (Ollama, LM Studio, a gateway). API keys are kept in the OS keyring.
   - The prompt must not invent experience. It may only reorder, reword and surface skills the resume already shows.
   - Every change is shown as a diff and accepted one by one. The score is recomputed after each acceptance.
-- A saved resume version per application, with ATS-safe DOCX and PDF export.
+- A saved resume version per application, with ATS-safe DOCX and PDF export. The tailored preview can also be exported without saving a version.
 - Optional cover-letter draft and interview-prep questions.
 
 **Integrations**
@@ -367,8 +367,8 @@ Each phase ends with passing tests and a manual check in `npm run tauri dev`.
 - Diff view with per-edit accept and live rescoring (`preview_changes` applies the accepted edits and scores the result; nothing is saved).
 - `resume_versions` table (both backends). `save_version` stores the text with its ATS score.
 - Export (`resume::export`): DOCX and PDF built in-process as a single column of plain text, plus Markdown. Both round-trip through the app's own importers in tests.
-- Commands: `suggest_changes`, `preview_changes`, `save_version`, `list_versions`, `export_version`, `get_ai_provider`, `save_ai_provider`, `save_api_key`, `clear_api_key`, `api_key_status`.
-- **Still to do:** run against the live API, a file picker for export paths, cover letter and interview prep, refusal fallbacks (the SDK's fallback middleware only covers the beta endpoint, which the structured-output call doesn't use), and PDF output for non-Latin-1 characters (they print as `?`).
+- Commands: `suggest_changes`, `preview_changes`, `save_version`, `list_versions`, `export_version`, `export_resume`, `get_ai_provider`, `save_ai_provider`, `save_api_key`, `clear_api_key`, `api_key_status`.
+- **Still to do:** run against the live API, cover letter and interview prep, refusal fallbacks (the SDK's fallback middleware only covers the beta endpoint, which the structured-output call doesn't use), and PDF output for non-Latin-1 characters (they print as `?`).
 
 ### Phase 4: LinkedIn (opt-in), dashboard, reminders (implemented)
 - `JobSource` trait (`sources/mod.rs`) with the public-page source and the MCP source. `sources::import` reads the page first and asks the MCP server only for LinkedIn links when the page failed or had no description; fields the server lacks are filled from the page.

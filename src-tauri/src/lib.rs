@@ -223,10 +223,20 @@ fn list_versions(db: State<Store>, application_id: i64) -> Result<Vec<ResumeVers
 #[tauri::command]
 fn export_version(db: State<Store>, version_id: i64, path: String, format: String) -> Result<String, String> {
     let v = db.get_version(version_id).map_err(|e| e.to_string())?;
-    let (ext, bytes) = match format.as_str() {
-        "docx" => ("docx", resume::export::to_docx(&v.content)),
-        "pdf" => ("pdf", resume::export::to_pdf(&v.content)),
-        "md" => ("md", v.content.clone().into_bytes()),
+    write_resume(&v.content, &path, &format)
+}
+
+/// Like `export_version`, for tailored text that hasn't been saved as a version.
+#[tauri::command]
+fn export_resume(content: String, path: String, format: String) -> Result<String, String> {
+    write_resume(&content, &path, &format)
+}
+
+fn write_resume(content: &str, path: &str, format: &str) -> Result<String, String> {
+    let (ext, bytes) = match format {
+        "docx" => ("docx", resume::export::to_docx(content)),
+        "pdf" => ("pdf", resume::export::to_pdf(content)),
+        "md" => ("md", content.as_bytes().to_vec()),
         other => return Err(format!("unsupported export format '{other}' (use docx, pdf or md)")),
     };
     let mut target = expand_home(path.trim());
@@ -378,6 +388,7 @@ pub fn run() {
             save_version,
             list_versions,
             export_version,
+            export_resume,
             get_ai_provider,
             save_ai_provider,
             save_api_key,

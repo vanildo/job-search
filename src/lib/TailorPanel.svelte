@@ -24,6 +24,18 @@
   let busy = $state(false);
   let error = $state("");
   let notice = $state("");
+  let elapsed = $state(0);
+
+  const waited = $derived(elapsed < 60 ? `${elapsed}s` : `${Math.floor(elapsed / 60)}m ${elapsed % 60}s`);
+
+  // Count the wait, so a slow model doesn't look like a frozen app.
+  $effect(() => {
+    if (!busy) return;
+    const started = Date.now();
+    elapsed = 0;
+    const timer = setInterval(() => (elapsed = Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => clearInterval(timer);
+  });
 
   let exportPath = $state("");
   let exportFormat = $state("docx");
@@ -35,7 +47,7 @@
   // A different resume or application invalidates the suggestions on screen.
   $effect(() => {
     resumeId; appId;
-    set = null; preview = null; accepted = {}; notice = "";
+    set = null; preview = null; accepted = {}; notice = ""; error = "";
     loadVersions();
   });
 
@@ -54,6 +66,8 @@
       // Edits with warnings start unticked so nothing questionable is accepted by default.
       accepted = Object.fromEntries(s.changes.map((c) => [c.id, c.warnings.length === 0]));
       await refresh();
+      const n = s.changes.length;
+      if (!error) notice = n ? `${n} suggested change${n === 1 ? "" : "s"} ready to review below.` : "Finished. No changes worth making for this job.";
     } catch (e) { error = String(e); }
     busy = false;
   }
@@ -71,6 +85,7 @@
 
   async function saveVersion() {
     if (!preview || resumeId === null || appId === null) return;
+    error = ""; notice = "";
     try {
       const v = await invoke<Version>("save_version", { resumeId, applicationId: appId, content: preview.text });
       notice = `Saved version with ATS score ${v.ats_score}.`;
@@ -83,6 +98,22 @@
     try {
       const written = await invoke<string>("export_version", { versionId: id, path: exportPath, format: exportFormat });
       notice = `Exported to ${written}`;
+    } catch (e) { error = String(e); }
+  }
+
+  /** Pick a file and write the tailored text there, without saving a version first. */
+  async function exportPreview(format: "docx" | "pdf") {
+    if (!preview) return;
+    const content = preview.text;
+    const company = apps.find((a) => a.id === appId)?.company.replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-|-$/g, "");
+    error = ""; notice = "";
+    try {
+      const path = await pickSavePath({
+        defaultPath: `resume${company ? `-${company}` : ""}.${format}`,
+        filters: [{ name: format === "docx" ? "Word document" : "PDF", extensions: [format] }],
+      });
+      if (!path) return;
+      notice = `Exported to ${await invoke<string>("export_resume", { content, path, format })}`;
     } catch (e) { error = String(e); }
   }
 
@@ -111,19 +142,29 @@
     <p class="muted">Import a resume first.</p>
   {:else}
     <div class="row">
-      <select bind:value={resumeId}>
+      <select bind:value={resumeId} disabled={busy}>
         {#each resumes as r}<option value={r.id}>{r.name}{r.is_base ? " (base)" : ""}</option>{/each}
       </select>
-      <select bind:value={appId}>
+      <select bind:value={appId} disabled={busy}>
         <option value={null}>Select application…</option>
         {#each apps as a}<option value={a.id}>{a.company} – {a.position}</option>{/each}
       </select>
-      <button onclick={suggest} disabled={busy || appId === null}>{busy ? `Asking ${providerName()}…` : "Suggest changes"}</button>
+      <button onclick={suggest} disabled={busy || appId === null}>{busy ? "Working…" : "Suggest changes"}</button>
     </div>
   {/if}
 
-  {#if error}<p class="error">{error}</p>{/if}
-  {#if notice}<p class="ok">{notice}</p>{/if}
+  <!-- Sticky, so messages from the buttons further down stay in view. -->
+  <div class="status">
+    {#if busy}
+      <div class="working">
+        <div role="status">Asking {providerName()} to tailor your resume…</div>
+        <progress aria-label="Waiting for suggestions"></progress>
+        <div class="muted">{waited} elapsed{ai.provider.kind === "anthropic" ? "" : ". Local models can take several minutes."}</div>
+      </div>
+    {/if}
+    <div role="alert">{#if error}<p class="error">{error}</p>{/if}</div>
+    <div role="status">{#if notice}<p class="ok">{notice}</p>{/if}</div>
+  </div>
 
   {#if set}
     <p class="big">
@@ -131,10 +172,6 @@
       {#if preview}→ <strong>{preview.score.score}</strong>{/if}
       <small>(keywords {set.baseline.keyword_score}%{#if preview} → {preview.score.keyword_score}%{/if})</small>
     </p>
-
-    {#if set.changes.length === 0}
-      <p class="muted">No changes worth making for this job.</p>
-    {/if}
 
     {#each set.changes as c (c.id)}
       <label class="change">
@@ -157,7 +194,11 @@
     {/if}
 
     {#if preview}
-      <button onclick={saveVersion}>Save as version for this application</button>
+      <div class="row">
+        <button onclick={saveVersion}>Save as version for this application</button>
+        <button onclick={() => exportPreview("docx")}>Export as Word</button>
+        <button onclick={() => exportPreview("pdf")}>Export as PDF</button>
+      </div>
       <details><summary>Preview resume text</summary><pre>{preview.text}</pre></details>
     {/if}
   {/if}
@@ -196,8 +237,12 @@
   .link { background: none; color: var(--accent); padding: 0 .25rem; }
   .big { font-size: 1.2rem; }
   .muted { color: var(--muted); font-size: .85rem; }
-  .error { color: var(--danger); }
-  .ok { color: var(--add-fg); background: var(--add-bg); padding: .4rem .6rem; border-radius: 6px; }
+  .status { position: sticky; top: .5rem; z-index: 1; }
+  .working { padding: .5rem .6rem; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); }
+  progress { width: 100%; accent-color: var(--accent); }
+  .error, .ok { padding: .4rem .6rem; border-radius: 6px; margin: .5rem 0; }
+  .error { color: var(--del-fg); background: var(--del-bg); }
+  .ok { color: var(--add-fg); background: var(--add-bg); }
   .change { display: flex; gap: .6rem; align-items: flex-start; margin: .5rem 0; padding: .5rem; border: 1px solid var(--border); border-radius: 6px; }
   .del, .add { padding: .25rem .4rem; border-radius: 4px; margin-bottom: .25rem; white-space: pre-wrap; }
   .del { background: var(--del-bg); color: var(--del-fg); text-decoration: line-through; }
